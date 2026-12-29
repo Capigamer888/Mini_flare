@@ -1,0 +1,6 @@
+# Dependencias aisladas del servidor GPU Worker (Colab / Cloud Run).
+# No instalar en el entorno local de vfxcli salvo que ejecutes el servidor localmente.
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+pydantic>=2.7.0
+requests>=2.31.0

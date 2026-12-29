@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vfxcli"
+version = "0.1.0"
+description = "Herramienta CLI modular para gestionar, generar y compilar VFX de Roblox (inspirada en Flare)."
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26.0",
+    "trimesh>=4.0.0",
+    "Pillow>=10.0.0",
+    "requests>=2.31.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+vfxcli = "vfxcli.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["vfxcli*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

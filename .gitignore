@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+
+# Entornos virtuales
+.venv/
+venv/
+
+# Secretos y configuración local
+.env
+.env.*
+!.env.example
+
+# Artefactos temporales generados por vfxcli
+effects/
