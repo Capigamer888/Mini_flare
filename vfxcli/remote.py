@@ -13,13 +13,17 @@ import requests
 DEFAULT_HEALTH_TIMEOUT = 15.0
 DEFAULT_BAKE_TIMEOUT = 300.0
 GLB_MAGIC = b"glTF"
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+PNG_PREFIX = b"\x89PNG"
 
-REMOTE_CAPABLE_GENERATORS = ("blender_meshes", "ai_mesh")
+REMOTE_CAPABLE_GENERATORS = ("blender_meshes", "blender_textures", "ai_mesh")
 _GENERATOR_ENDPOINTS: dict[str, str] = {
     "blender_meshes": "blender",
     "blender": "blender",
+    "blender_textures": "blender_textures",
     "ai_mesh": "ai_mesh",
 }
+_PNG_ENDPOINTS = frozenset({"blender_textures"})
 
 
 class RemoteError(RuntimeError):
@@ -159,6 +163,15 @@ def validate_glb_bytes(data: bytes, *, source: str = "servidor remoto") -> bytes
     return bytes(data)
 
 
+def validate_png_bytes(data: bytes, *, source: str = "servidor remoto") -> bytes:
+    """Verifica que los bytes descargados correspondan a una imagen `.png` válida (`b'\\x89PNG'`)."""
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 8 or not bytes(data).startswith(PNG_PREFIX):
+        raise RemoteRequestError(
+            f"La respuesta de {source} no es un archivo .png válido (falta cabecera binaria '\\x89PNG')."
+        )
+    return bytes(data)
+
+
 def _format_connection_error(url: str, exc: requests.RequestException) -> str:
     msg = str(exc)
     if "NameResolutionError" in msg or "getaddrinfo failed" in msg:
@@ -224,6 +237,11 @@ def _build_remote_payload(endpoint: str, params: dict[str, Any]) -> dict[str, An
             "shape": params.get("shape"),
             "params": dict(params),
         }
+    if endpoint == "blender_textures":
+        return {
+            "pattern": params.get("pattern"),
+            "params": dict(params),
+        }
     if endpoint == "ai_mesh":
         return {
             "prompt": params.get("prompt"),
@@ -247,7 +265,7 @@ def bake_remote(
     env: Optional[Mapping[str, str]] = None,
     env_file: Optional[Path | str] = None,
 ) -> Path:
-    """Envía un trabajo a `POST <VFXCLI_GPU_URL>/bake/<generator>`, valida `.glb` y lo guarda."""
+    """Envía un trabajo a `POST <VFXCLI_GPU_URL>/bake/<generator>`, valida `.glb`/`.png` y lo guarda."""
     if not isinstance(generator, str) or not generator.strip():
         raise ValueError("El nombre de generador remoto no puede estar vacío.")
     if not isinstance(params, dict):
@@ -258,8 +276,14 @@ def bake_remote(
     url = f"{cfg.base_url}/bake/{endpoint}"
     payload = _build_remote_payload(endpoint, params)
 
+    expects_png = endpoint in _PNG_ENDPOINTS
+    accept_header = (
+        "image/png, application/octet-stream"
+        if expects_png
+        else "model/gltf-binary, application/octet-stream"
+    )
     headers = {
-        "Accept": "model/gltf-binary, application/octet-stream",
+        "Accept": accept_header,
         **cfg.headers(),
     }
     poster = session.post if session is not None else requests.post
@@ -278,8 +302,12 @@ def bake_remote(
     if not (200 <= response.status_code < 300):
         raise RemoteRequestError(_format_http_error(url, response, "Fallo en GPU Worker"))
 
-    glb_bytes = validate_glb_bytes(response.content, source=url)
+    content_bytes = (
+        validate_png_bytes(response.content, source=url)
+        if expects_png
+        else validate_glb_bytes(response.content, source=url)
+    )
     target = Path(output_path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(glb_bytes)
+    target.write_bytes(content_bytes)
     return target

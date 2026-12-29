@@ -191,6 +191,10 @@ def main() -> None:
     seed = int(params.get("seed", 42))
     max_triangles = int(params.get("max_triangles", roblox_optimizer.DEFAULT_MAX_TRIANGLES))
     pivot = str(params.get("pivot", "center"))
+    material_preset = str(params.get("material_preset", "none"))
+    primary_color = params.get("primary_color")
+    accent_color = params.get("accent_color")
+    texture_size = int(params.get("texture_size", 1024))
 
     roblox_optimizer.clear_scene()
     rng = random.Random(seed)
@@ -217,6 +221,11 @@ def main() -> None:
         max_triangles=max_triangles,
         pivot=pivot,
         name="ClothRibbon",
+        material_preset=material_preset,
+        primary_color=primary_color,
+        accent_color=accent_color,
+        texture_size=texture_size,
+        seed=seed,
     )
 
 

@@ -68,7 +68,8 @@ def _create_single_tendril(
     curve_data.bevel_depth = thickness * rng.uniform(0.82, 1.18)
     curve_data.bevel_resolution = 4
     curve_data.use_fill_caps = False
-    curve_data.use_uv_as_generated = False
+    if hasattr(curve_data, "use_uv_as_generated"):
+        curve_data.use_uv_as_generated = False
 
     spline = curve_data.splines.new(type="BEZIER")
     num_points = 7
@@ -125,6 +126,10 @@ def main() -> None:
     seed = int(params.get("seed", 42))
     max_triangles = int(params.get("max_triangles", roblox_optimizer.DEFAULT_MAX_TRIANGLES))
     pivot = str(params.get("pivot", "bottom"))
+    material_preset = str(params.get("material_preset", "none"))
+    primary_color = params.get("primary_color")
+    accent_color = params.get("accent_color")
+    texture_size = int(params.get("texture_size", 1024))
 
     roblox_optimizer.clear_scene()
     rng = random.Random(seed)
@@ -148,6 +153,11 @@ def main() -> None:
         max_triangles=max_triangles,
         pivot=pivot,
         name="OrganicTendrils",
+        material_preset=material_preset,
+        primary_color=primary_color,
+        accent_color=accent_color,
+        texture_size=texture_size,
+        seed=seed,
     )
 
 

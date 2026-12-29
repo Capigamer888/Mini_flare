@@ -30,7 +30,8 @@ defecto `.`).
   Revisa dependencias Python (`numpy`, `trimesh`, `Pillow`, `requests`), Blender local
   (`BLENDER_PATH`/`PATH`), credenciales Roblox (`ROBLOX_API_KEY`, `ROBLOX_CREATOR_ID`),
   proveedores AI Mesh y estado del GPU Worker (`VFXCLI_GPU_URL`). Con `--check-remote`
-  ejecuta `GET /health` en vivo.
+  ejecuta `GET /health` en vivo y reporta `blender`, `gpu`, `cycles_gpu`, `vram` libre/total
+  y el backend activo de `ai_mesh`.
 
 - **Inicializar un efecto nuevo**:
   ```powershell
@@ -47,7 +48,7 @@ defecto `.`).
   - Sin `--only`: ejecuta los generadores cuyos parámetros o código hayan cambiado (`generator_hash`).
   - Con `--only <nombre_asset>`: regenera **únicamente** ese asset sin tocar otros archivos ni entradas del manifiesto.
   - Con `--force`: regenera aunque el hash no haya cambiado.
-  - Con `--remote`: delega los generadores de GPU (`blender_meshes`, `ai_mesh`) al servidor configurado en `VFXCLI_GPU_URL` (Google Colab o Cloud Run) usando `VFXCLI_GPU_TOKEN` si existe. Además, si falta Blender local al hornear `blender_meshes` pero `VFXCLI_GPU_URL` está configurado, `vfxcli` hace **fallback automático** al GPU Worker y guarda `generator_hash` igual que en local.
+  - Con `--remote`: delega los generadores de GPU (`blender_meshes`, `blender_textures`, `ai_mesh`) al servidor configurado en `VFXCLI_GPU_URL` (Google Colab o Cloud Run) usando `VFXCLI_GPU_TOKEN` si existe. Además, si falta Blender local al hornear `blender_meshes` o `blender_textures` pero `VFXCLI_GPU_URL` está configurado, `vfxcli` hace **fallback automático** al GPU Worker y guarda `generator_hash` igual que en local.
 
 - **Subir assets nuevos o modificados a Roblox Open Cloud**:
   ```powershell
@@ -87,7 +88,7 @@ Genera `.obj` triangulados en `effects/<nombre_efecto>/meshes/<nombre>.obj` con 
 | `impact_spikes` | Corona de picos irregulares para explosiones, tierra o hielo (`V` de base a punta) | `count=12`, `radius=2.0`, `min_height=1.0`, `max_height=3.0`, `seed=42` |
 | `cracked_dome` | Domo semiesférico optimizado con desplazamiento agrietado para escudos o impactos | `radius=3.0`, `subdivisions=3`, `noise_strength=0.08`, `seed=42` |
 
-### B. Mallas orgánicas en Blender 4.x (`"generator": "blender_meshes"`)
+### B. Mallas orgánicas en Blender 4.x + Bakeo PBR Cycles (`"generator": "blender_meshes"`)
 Genera `.glb` optimizados (eje `+Y` arriba, `DECIMATE` automático `< 10,000` tris) en `effects/<nombre_efecto>/meshes/<nombre>.glb`. Despacha mediante `params["shape"]`:
 
 | `shape` | Uso típico en VFX | Parámetros y valores por defecto |
@@ -96,8 +97,15 @@ Genera `.glb` optimizados (eje `+Y` arriba, `DECIMATE` automático `< 10,000` tr
 | `sculpted_spike_cluster` | Cúmulo esculpido de garras, cristales o rocas fracturadas (`REMESH` Voxel + `DISPLACE` Voronoi/Clouds) | `count=9`, `radius=2.5`, `height=4.0`, `roughness=0.35`, `seed=42`, `max_triangles=8000` |
 | `cloth_ribbon` | Telas, capas o cintas orgánicas onduladas/rasgadas (`CLOTH` congelado en `frame` + `SOLIDIFY`) | `length=8.0`, `width=2.2`, `waves=3`, `frame=15`, `tear_amount=0.25`, `seed=42`, `max_triangles=8000` |
 
+**Acabado PBR horneado en Cycles (`cycles_bake`, opcional en los 3 shapes)**:
+Añade `material_preset` en `params` para construir un shader procedural con `Ambient Occlusion`, `Geometry (Pointiness)`, `Noise` y `Voronoi`, hornear mapas `1024x1024` de **Color** y **Roughness** en Cycles GPU y empaquetarlos dentro del `.glb` (`Principled BSDF`) para que lleguen listos como `MeshPart` texturizado a Roblox Studio:
+- `material_preset`: `"none"` (defecto, sin bakeo), `"obsidian_veins"` (obsidiana oscura con vetas en hendiduras), `"tattered_shadow"` (tela fúnebre mate con bordes ceniza), `"bone_porcelain"` (porcelana/hueso antiguo con microgrietas) o `"cursed_gold"` (oro victoriano oxidado con pátina oscura en grietas).
+- Parámetros opcionales: `primary_color` (`#RRGGBB`), `accent_color` (`#RRGGBB`), `texture_size` (defecto `1024`).
+
 ### C. Esculturas orgánicas AI 3D (`"generator": "ai_mesh"`)
-Genera `.glb` en `effects/<nombre_efecto>/meshes/<nombre>.glb` optimizados para Roblox mediante el GPU Worker (`gpu_worker/colab_worker.ipynb` o Cloud Run) o proveedores externos:
+Genera `.glb` en `effects/<nombre_efecto>/meshes/<nombre>.glb` optimizados para Roblox mediante el GPU Worker (`gpu_worker/colab_worker.ipynb` con `ENABLE_AI_MESH = True` -> `gpu_worker/ai_mesh_runner.py`, o Cloud Run) o proveedores externos:
+- **Actívalo solo cuando `python -m vfxcli doctor --check-remote` confirme `ai_mesh` activo** (ej. `ai_mesh=custom_command | ai_backend=hunyuan3d-2` o `hunyuan3d-2mini`/`triposr`/`shap_e`, o `tripo`/`meshy`).
+- En Colab, `ai_mesh_runner.py` detecta la VRAM automáticamente (`>= 18 GB` L4/A100 usa `Hunyuan3D-2` fp16 + pintura PBR; `12–17 GB` T4 usa modo ligero `Hunyuan3D-2mini`/`TripoSR` fp16 con offloading) y libera la VRAM al terminar para no afectar a Blender Cycles.
 - Parámetros en `params`:
   - `prompt` (**requerido**): descripción detallada de la escultura (ej. `"stylized roaring obsidian dragon head for anime game VFX, clean silhouette"`).
   - `max_triangles`: límite tras optimización (defecto `8000`, máximo `9999`).
@@ -105,7 +113,7 @@ Genera `.glb` en `effects/<nombre_efecto>/meshes/<nombre>.glb` optimizados para 
   - `seed`: entero determinista (defecto `42`).
   - `provider`: `"remote"` (defecto, usa `VFXCLI_GPU_URL`), `"tripo"` (`TRIPO_API_KEY`) o `"meshy"` (`MESHY_API_KEY`).
 
-### D. Texturas y Flipbooks (`"generator": "textures"`)
+### D. Texturas y Flipbooks CPU rápidos (`"generator": "textures"`)
 Genera PNG `RGBA` en `effects/<nombre_efecto>/textures/<nombre>.png`, reproducibles con `seed` y con margen hacia alfa `0` en los bordes de cada celda para evitar sangrado. Despacha mediante `params["pattern"]`:
 
 - **Parámetros comunes**:
@@ -127,6 +135,17 @@ Genera PNG `RGBA` en `effects/<nombre_efecto>/textures/<nombre>.png`, reproducib
 - `grid=4` (`Grid4x4`): recomendado por defecto para `ParticleEmitter` (`256x256` por cuadro en `1024x1024`).
 - `grid=8` (`Grid8x8`): animaciones largas o en cámara lenta (`128x128` por cuadro en `1024x1024`).
 - `grid=1`: exclusivamente para `Beam` y `Trail` con scroll continuo en X (`wispy_trail`).
+
+### E. Flipbooks volumétricos y PBR en Blender Cycles GPU (`"generator": "blender_textures"`)
+Renderiza flipbooks `4x4` u `8x8` (`1024x1024` PNG `RGBA`, fondo transparente `film_transparent = True`, sin sangrado entre celdas) usando **Cycles GPU CUDA** (con fallback automático a CPU + denoising). Soporta `bake --remote` (`POST /bake/blender_textures`) y fallback automático al GPU Worker si falta Blender local:
+
+| `pattern` | Qué genera en Cycles 3D | Parámetros recomendados |
+| :--- | :--- | :--- |
+| `abyss_smoke` | Volumen 3D denso con iluminación lateral y auto-sombreado interno (self-shadowing) evolucionando en 16/64 cuadros | `grid=4`, `size=1024`, `samples=24`, `color_mode="colored"\|"tintable"`, `primary_color`, `secondary_color`, `density=14.0`, `turbulence=0.65`, `seed=42` |
+| `energy_vortex` | Remolino volumétrico 3D con núcleo brillante emisivo y disipación en volutas espirales | `grid=4`, `size=1024`, `samples=24`, `primary_color`, `secondary_color`, `swirl=2.8`, `emission_strength=9.0`, `seed=42` |
+| `ground_fissure_pbr` | Plano desplazado con grietas reales esculpidas, luz cenital rasante y núcleo emisivo abriéndose cuadro a cuadro | `grid=4`, `size=1024`, `samples=24`, `primary_color`, `accent_color`, `branch_count=8`, `crack_width=0.055`, `glow_intensity=6.5`, `seed=42` |
+
+Úsalo cuando necesites volumen 3D real, sombras internas o relieve PBR imposible de lograr con ruido 2D en CPU (`textures`).
 
 ### Ejemplo válido de `effects/<nombre_efecto>/manifest.json`
 ```json

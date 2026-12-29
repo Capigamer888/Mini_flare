@@ -156,11 +156,14 @@ def cmd_bake(args: argparse.Namespace) -> int:
             used_remote = True
         else:
             try:
-                generate_fn(asset.params, output_path)
+                if asset.generator == "blender_textures":
+                    generate_fn(asset.params, output_path, allow_remote_fallback=False)  # type: ignore[call-arg]
+                else:
+                    generate_fn(asset.params, output_path)
             except RuntimeError as exc:
                 # Fallback inteligente a GPU remota si falta Blender local pero VFXCLI_GPU_URL está configurado.
                 if (
-                    asset.generator == "blender_meshes"
+                    asset.generator in ("blender_meshes", "blender_textures")
                     and exc.__class__.__name__ == "BlenderNotFoundError"
                     and is_remote_configured(env_file=env_file)
                 ):
@@ -303,10 +306,23 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 gpu_info = health.get("gpu", {})
                 blender_info = health.get("blender", {})
                 ai_prov = health.get("ai_mesh_provider", "desconocido")
+                ai_detail = health.get("ai_mesh") if isinstance(health.get("ai_mesh"), dict) else {}
+                cycles_gpu = health.get("cycles_gpu")
+                extras = []
+                if cycles_gpu is not None:
+                    extras.append(f"cycles_gpu={bool(cycles_gpu)}")
+                vram_free = gpu_info.get("vram_free_mb")
+                vram_total = gpu_info.get("vram_total_mb")
+                if vram_free is not None and vram_total is not None:
+                    extras.append(f"vram={vram_free}/{vram_total}MiB")
+                ai_backend = ai_detail.get("backend")
+                if ai_backend and ai_backend != ai_prov:
+                    extras.append(f"ai_backend={ai_backend}")
+                extra_suffix = (" | " + " | ".join(extras)) if extras else ""
                 print(
                     f"  [OK] /health: status={health.get('status', 'ok')} | "
                     f"blender={blender_info.get('available', False)} | "
-                    f"gpu={gpu_info.get('available', False)} | ai_mesh={ai_prov}"
+                    f"gpu={gpu_info.get('available', False)} | ai_mesh={ai_prov}{extra_suffix}"
                 )
             except RemoteError as exc:
                 has_failure = True
@@ -412,7 +428,7 @@ def build_parser() -> argparse.ArgumentParser:
     bake_parser.add_argument(
         "--remote",
         action="store_true",
-        help="Delega los generadores de GPU (blender_meshes, ai_mesh) al servidor VFXCLI_GPU_URL.",
+        help="Delega los generadores de GPU (blender_meshes, blender_textures, ai_mesh) al servidor VFXCLI_GPU_URL.",
     )
     bake_parser.set_defaults(handler=cmd_bake)
 

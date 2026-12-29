@@ -1,4 +1,4 @@
-"""Servidor FastAPI ligero para ejecutar Blender headless y generación `ai_mesh` en GPU remota.
+"""Servidor FastAPI ligero para ejecutar Blender Cycles GPU y generación `ai_mesh` en GPU remota.
 
 Desplegable en Google Colab (`gpu_worker/colab_worker.ipynb`) o Google Cloud Run (`gpu_worker/Dockerfile`).
 """
@@ -22,7 +22,9 @@ from pydantic import BaseModel, Field
 import requests
 
 GLB_MAGIC = b"glTF"
+PNG_PREFIX = b"\x89PNG"
 DEFAULT_BLENDER_TIMEOUT = 240.0
+DEFAULT_BLENDER_TEX_TIMEOUT = 300.0
 DEFAULT_AI_TIMEOUT = 360.0
 
 BLENDER_SHAPE_SCRIPTS: dict[str, str] = {
@@ -30,14 +32,22 @@ BLENDER_SHAPE_SCRIPTS: dict[str, str] = {
     "sculpted_spike_cluster": "sculpted_spike_cluster.py",
     "cloth_ribbon": "cloth_ribbon.py",
 }
+BLENDER_TEXTURE_PATTERNS: tuple[str, ...] = (
+    "abyss_smoke",
+    "energy_vortex",
+    "ground_fissure_pbr",
+)
 
 TRIPO_TASK_URL = "https://api.tripo3d.ai/v2/openapi/task"
 MESHY_TEXT_TO_3D_URL = "https://api.meshy.ai/openapi/v2/text-to-3d"
 
 app = FastAPI(
     title="vfxcli GPU Worker",
-    version="0.1.0",
-    description="Worker remoto para hornear mallas Blender 4.x y esculturas AI 3D optimizadas para Roblox.",
+    version="0.2.0",
+    description=(
+        "Worker remoto para hornear mallas PBR en Blender Cycles GPU, flipbooks volumétricos RGBA "
+        "y esculturas AI 3D open-source optimizadas para Roblox."
+    ),
 )
 
 
@@ -45,6 +55,13 @@ class BlenderBakeRequest(BaseModel):
     """Solicitud para `POST /bake/blender`."""
 
     shape: str
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class BlenderTextureBakeRequest(BaseModel):
+    """Solicitud para `POST /bake/blender_textures`."""
+
+    pattern: str
     params: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -104,21 +121,68 @@ def _probe_blender() -> dict[str, Any]:
 def _probe_gpu() -> dict[str, Any]:
     nvidia_smi = shutil.which("nvidia-smi")
     if not nvidia_smi:
-        return {"available": False, "devices": []}
+        return {
+            "available": False,
+            "devices": [],
+            "vram_total_mb": None,
+            "vram_free_mb": None,
+        }
     try:
         proc = subprocess.run(
-            [nvidia_smi, "--query-gpu=name,memory.total", "--format=csv,noheader"],
+            [
+                nvidia_smi,
+                "--query-gpu=name,memory.total,memory.free",
+                "--format=csv,noheader,nounits",
+            ],
             capture_output=True,
             text=True,
             timeout=10.0,
             check=False,
         )
         if proc.returncode == 0 and proc.stdout.strip():
-            devices = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-            return {"available": bool(devices), "devices": devices}
+            devices: list[str] = []
+            vram_total_mb: Optional[int] = None
+            vram_free_mb: Optional[int] = None
+            for idx, raw_line in enumerate(proc.stdout.splitlines()):
+                line = raw_line.strip()
+                if not line:
+                    continue
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) >= 3:
+                    name, total_s, free_s = parts[0], parts[1], parts[2]
+                    devices.append(f"{name}, {total_s} MiB")
+                    if idx == 0:
+                        try:
+                            vram_total_mb = int(float(total_s))
+                            vram_free_mb = int(float(free_s))
+                        except ValueError:
+                            pass
+                else:
+                    devices.append(line)
+            return {
+                "available": bool(devices),
+                "devices": devices,
+                "vram_total_mb": vram_total_mb,
+                "vram_free_mb": vram_free_mb,
+            }
     except (OSError, subprocess.TimeoutExpired):
         pass
-    return {"available": False, "devices": []}
+    return {
+        "available": False,
+        "devices": [],
+        "vram_total_mb": None,
+        "vram_free_mb": None,
+    }
+
+
+def _probe_cycles_gpu(blender_info: dict[str, Any], gpu_info: dict[str, Any]) -> bool:
+    """Indica si Blender Cycles dispone de GPU CUDA en este worker."""
+    if not (blender_info.get("available") and gpu_info.get("available")):
+        return False
+    env_override = os.environ.get("VFXCLI_CYCLES_GPU", "").strip().lower()
+    if env_override in ("0", "false", "no"):
+        return False
+    return True
 
 
 def _detect_ai_mesh_provider() -> str:
@@ -129,6 +193,18 @@ def _detect_ai_mesh_provider() -> str:
     if os.environ.get("MESHY_API_KEY", "").strip():
         return "meshy"
     return "none"
+
+
+def _probe_ai_mesh(gpu_info: dict[str, Any]) -> dict[str, Any]:
+    provider = _detect_ai_mesh_provider()
+    backend = os.environ.get("AI_MESH_BACKEND", "").strip() or provider
+    return {
+        "available": provider != "none",
+        "provider": provider,
+        "backend": backend,
+        "vram_total_mb": gpu_info.get("vram_total_mb"),
+        "vram_free_mb": gpu_info.get("vram_free_mb"),
+    }
 
 
 def verify_bearer_token(authorization: Optional[str] = Header(default=None)) -> None:
@@ -146,6 +222,12 @@ def verify_bearer_token(authorization: Optional[str] = Header(default=None)) -> 
 def _validate_glb(data: bytes) -> bytes:
     if len(data) < 12 or not data.startswith(GLB_MAGIC):
         raise HTTPException(status_code=500, detail="El archivo generado no es un .glb válido.")
+    return data
+
+
+def _validate_png(data: bytes) -> bytes:
+    if len(data) < 8 or not data.startswith(PNG_PREFIX):
+        raise HTTPException(status_code=500, detail="El archivo generado no es un .png válido.")
     return data
 
 
@@ -304,19 +386,31 @@ def _generate_via_meshy_api(prompt: str, seed: int, max_triangles: int, api_key:
 
 @app.get("/health", dependencies=[Depends(verify_bearer_token)])
 def health() -> dict[str, Any]:
-    """Reporta estado del worker, Blender headless, GPU (`nvidia-smi`) y proveedor `ai_mesh`."""
+    """Reporta estado del worker, Blender Cycles GPU, VRAM libre/total y proveedor `ai_mesh`."""
+    blender_info = _probe_blender()
+    gpu_info = _probe_gpu()
+    cycles_gpu = _probe_cycles_gpu(blender_info, gpu_info)
+    ai_info = _probe_ai_mesh(gpu_info)
     return {
         "status": "ok",
-        "blender": _probe_blender(),
-        "gpu": _probe_gpu(),
-        "ai_mesh_provider": _detect_ai_mesh_provider(),
+        "blender": blender_info,
+        "gpu": gpu_info,
+        "cycles_gpu": cycles_gpu,
+        "ai_mesh_provider": ai_info["provider"],
+        "ai_mesh": ai_info,
+        "endpoints": [
+            "/health",
+            "/bake/blender",
+            "/bake/blender_textures",
+            "/bake/ai_mesh",
+        ],
     }
 
 
 @app.post("/bake/blender", dependencies=[Depends(verify_bearer_token)])
 @app.post("/bake/blender_meshes", dependencies=[Depends(verify_bearer_token)])
 def bake_blender(req: BlenderBakeRequest) -> Response:
-    """Ejecuta un script `bpy` de `vfxcli/generators/blender_scripts/` y devuelve el `.glb`."""
+    """Ejecuta un script `bpy` de `vfxcli/generators/blender_scripts/` y devuelve el `.glb` (con PBR opcional)."""
     script_name = BLENDER_SHAPE_SCRIPTS.get(req.shape)
     if not script_name:
         valid = ", ".join(sorted(BLENDER_SHAPE_SCRIPTS))
@@ -369,6 +463,66 @@ def bake_blender(req: BlenderBakeRequest) -> Response:
     return Response(content=glb_bytes, media_type="model/gltf-binary")
 
 
+@app.post("/bake/blender_textures", dependencies=[Depends(verify_bearer_token)])
+def bake_blender_textures(req: BlenderTextureBakeRequest) -> Response:
+    """Renderiza un flipbook volumétrico RGBA (`1024x1024`) con Blender Cycles GPU y devuelve PNG."""
+    if req.pattern not in BLENDER_TEXTURE_PATTERNS:
+        valid = ", ".join(BLENDER_TEXTURE_PATTERNS)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Patrón volumétrico inválido: {req.pattern!r}. Válidos: {valid}.",
+        )
+
+    blender_bin = _find_blender()
+    if not blender_bin:
+        raise HTTPException(status_code=503, detail="Blender no está instalado en este GPU Worker.")
+
+    script_path = _resolve_scripts_dir() / "volumetric_flipbook.py"
+    if not script_path.is_file():
+        raise HTTPException(status_code=500, detail=f"Script volumétrico no encontrado en worker: '{script_path}'.")
+
+    with tempfile.TemporaryDirectory(prefix="vfxcli_worker_btex_") as tmp_dir:
+        tmp = Path(tmp_dir)
+        out_png = tmp / f"{req.pattern}.png"
+        cfg_path = tmp / "config.json"
+        merged_params = {**req.params, "pattern": req.pattern}
+        cfg_path.write_text(
+            json.dumps({"pattern": req.pattern, "output_path": str(out_png), "params": merged_params}),
+            encoding="utf-8",
+        )
+
+        cmd = [
+            blender_bin,
+            "--background",
+            "--factory-startup",
+            "--python",
+            str(script_path),
+            "--",
+            str(cfg_path),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=DEFAULT_BLENDER_TEX_TIMEOUT,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise HTTPException(
+                status_code=504,
+                detail="Timeout ejecutando Blender Cycles volumétrico en GPU Worker.",
+            ) from exc
+
+        if proc.returncode != 0 or not out_png.is_file() or out_png.stat().st_size == 0:
+            detail = (proc.stderr or proc.stdout or "Error ejecutando Blender Cycles")[-800:]
+            raise HTTPException(status_code=500, detail=f"Blender Cycles falló (código {proc.returncode}): {detail}")
+
+        png_bytes = _validate_png(out_png.read_bytes())
+
+    return Response(content=png_bytes, media_type="image/png")
+
+
 @app.post("/bake/ai_mesh", dependencies=[Depends(verify_bearer_token)])
 def bake_ai_mesh(req: AIMeshBakeRequest) -> Response:
     """Genera una escultura orgánica con `AI_MESH_COMMAND` o API 3D y la optimiza con `roblox_optimizer.py`."""
@@ -400,7 +554,7 @@ def bake_ai_mesh(req: AIMeshBakeRequest) -> Response:
                 status_code=503,
                 detail=(
                     "No hay backend configurado para `ai_mesh` en este GPU Worker. "
-                    "Define `AI_MESH_COMMAND` (ej. Hunyuan3D/TripoSR en GPU) o `TRIPO_API_KEY` / `MESHY_API_KEY`."
+                    "Define `AI_MESH_COMMAND` (ej. `gpu_worker/ai_mesh_runner.py` en Colab) o `TRIPO_API_KEY` / `MESHY_API_KEY`."
                 ),
             )
 
