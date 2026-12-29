@@ -307,7 +307,7 @@ def generate(
     normalized = _validate_params(params)
     target = Path(output_path)
     merged_env = load_env_values(env=env, env_file=env_file)
-    cfg = remote_config if remote_config is not None else load_remote_config(env=merged_env)
+    cfg = remote_config if remote_config is not None else load_remote_config(env=merged_env, env_file=env_file)
     provider = normalized["provider"]
 
     if provider == "remote":

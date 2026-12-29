@@ -135,8 +135,7 @@ def cmd_bake(args: argparse.Namespace) -> int:
         return 0
 
     use_remote_flag = bool(getattr(args, "remote", False))
-    dir_env = Path(args.dir) / ".env"
-    env_file = dir_env if dir_env.is_file() else None
+    env_file = Path(args.dir) / ".env"
     baked_count = 0
     for asset in targets:
         generate_fn, generator_source = resolve_generator(asset.generator)

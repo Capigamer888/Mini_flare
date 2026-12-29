@@ -159,6 +159,29 @@ def validate_glb_bytes(data: bytes, *, source: str = "servidor remoto") -> bytes
     return bytes(data)
 
 
+def _format_connection_error(url: str, exc: requests.RequestException) -> str:
+    msg = str(exc)
+    if "NameResolutionError" in msg or "getaddrinfo failed" in msg:
+        return (
+            f"No se pudo resolver el host del GPU Worker ({url}): {msg}. "
+            "Sugerencia: si el túnel de trycloudflare.com acaba de iniciarse, espera 10-15s y ejecuta "
+            "`ipconfig /flushdns` (o prueba con DNS 1.1.1.1); si el túnel anterior se cerró, "
+            "reinicia la celda 4 en Colab y actualiza VFXCLI_GPU_URL en `.env`."
+        )
+    return f"No se pudo conectar al GPU Worker ({url}): {msg}"
+
+
+def _format_http_error(url: str, response: requests.Response, prefix: str) -> str:
+    if response.status_code == 530:
+        return (
+            f"{prefix} ({url}, HTTP 530): el túnel de Cloudflare no alcanza el origen "
+            "(la celda de Colab se detuvo o el túnel expiró). Reinicia la celda 4 en Colab "
+            "y actualiza VFXCLI_GPU_URL y VFXCLI_GPU_TOKEN en `.env`."
+        )
+    detail = _extract_error_detail(response)
+    return f"{prefix} ({url}, HTTP {response.status_code}): {detail}"
+
+
 def check_remote_health(
     *,
     config: Optional[RemoteConfig] = None,
@@ -175,7 +198,7 @@ def check_remote_health(
     try:
         response = getter(url, headers=cfg.headers(), timeout=timeout)
     except requests.RequestException as exc:
-        raise RemoteRequestError(f"No se pudo conectar al GPU Worker ({url}): {exc}") from exc
+        raise RemoteRequestError(_format_connection_error(url, exc)) from exc
 
     if response.status_code in (401, 403):
         detail = _extract_error_detail(response)
@@ -184,10 +207,7 @@ def check_remote_health(
             "Verifica `VFXCLI_GPU_TOKEN`."
         )
     if not (200 <= response.status_code < 300):
-        detail = _extract_error_detail(response)
-        raise RemoteRequestError(
-            f"Error de salud en GPU Worker ({url}, HTTP {response.status_code}): {detail}"
-        )
+        raise RemoteRequestError(_format_http_error(url, response, "Error de salud en GPU Worker"))
 
     try:
         data = response.json()
@@ -247,7 +267,7 @@ def bake_remote(
     try:
         response = poster(url, json=payload, headers=headers, timeout=timeout)
     except requests.RequestException as exc:
-        raise RemoteRequestError(f"Error de conexión con GPU Worker ({url}): {exc}") from exc
+        raise RemoteRequestError(_format_connection_error(url, exc)) from exc
 
     if response.status_code in (401, 403):
         detail = _extract_error_detail(response)
@@ -256,10 +276,7 @@ def bake_remote(
             "Verifica `VFXCLI_GPU_TOKEN`."
         )
     if not (200 <= response.status_code < 300):
-        detail = _extract_error_detail(response)
-        raise RemoteRequestError(
-            f"Fallo en GPU Worker ({url}, HTTP {response.status_code}): {detail}"
-        )
+        raise RemoteRequestError(_format_http_error(url, response, "Fallo en GPU Worker"))
 
     glb_bytes = validate_glb_bytes(response.content, source=url)
     target = Path(output_path)

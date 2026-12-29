@@ -123,6 +123,24 @@ class TestRemoteAndAIMesh(unittest.TestCase):
                 with self.assertRaises(RemoteRequestError):
                     bake_remote("ai_mesh", {"prompt": "skull"}, tmp_dir / "net.glb", config=cfg)
 
+            # 5b) Error DNS y HTTP 530 devuelven diagnóstico claro (sin volcar HTML crudo).
+            with mock.patch(
+                "requests.get",
+                side_effect=requests.ConnectionError("NameResolutionError: getaddrinfo failed"),
+            ):
+                with self.assertRaises(RemoteRequestError) as dns_ctx:
+                    check_remote_health(config=cfg)
+            self.assertIn("flushdns", str(dns_ctx.exception))
+
+            with mock.patch(
+                "requests.get",
+                return_value=_mock_response(530, text="<!doctype html><html>Cloudflare 1033</html>"),
+            ):
+                with self.assertRaises(RemoteRequestError) as cf_ctx:
+                    check_remote_health(config=cfg)
+            self.assertIn("HTTP 530", str(cf_ctx.exception))
+            self.assertNotIn("<!doctype html>", str(cf_ctx.exception))
+
             # 6) Sin VFXCLI_GPU_URL -> RemoteConfigError.
             with self.assertRaises(RemoteConfigError):
                 check_remote_health(env={}, env_file=tmp_dir / "missing.env")
