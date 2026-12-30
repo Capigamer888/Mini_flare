@@ -101,6 +101,8 @@ def choose_backend(
     tier_cfg = select_vram_tier(vram_gb)
     found = detect_installed_backends() if installed is None else list(installed)
     req = (requested or "auto").strip().lower()
+    if req in ("hunyuan3d-2", "hunyuan3d-2mini", "hunyuan3d_2"):
+        req = "hunyuan3d"
 
     if req != "auto":
         if req not in found:
@@ -384,10 +386,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Escala uniformemente la escultura para que su dimensión máxima mida este valor en studs.",
     )
+    default_backend = (os.environ.get("AI_MESH_BACKEND", "auto") or "auto").strip().lower()
+    if default_backend in ("hunyuan3d-2", "hunyuan3d-2mini", "hunyuan3d_2"):
+        default_backend = "hunyuan3d"
+    if default_backend not in ("auto", "hunyuan3d", "triposr", "shap_e"):
+        default_backend = "auto"
+
     parser.add_argument(
         "--backend",
         choices=("auto", "hunyuan3d", "triposr", "shap_e"),
-        default=os.environ.get("AI_MESH_BACKEND", "auto"),
+        default=default_backend,
         help="Backend 3D a utilizar (defecto: auto según VRAM y paquetes instalados).",
     )
     parser.add_argument(
