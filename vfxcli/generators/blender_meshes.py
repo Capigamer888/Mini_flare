@@ -17,6 +17,8 @@ SHAPE_SCRIPTS: dict[str, str] = {
     "organic_tendrils": "organic_tendrils.py",
     "sculpted_spike_cluster": "sculpted_spike_cluster.py",
     "cloth_ribbon": "cloth_ribbon.py",
+    "victorian_briefcase": "victorian_briefcase.py",
+    "puppet_crossbar": "puppet_crossbar.py",
 }
 
 

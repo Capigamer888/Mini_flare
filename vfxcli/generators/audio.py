@@ -275,10 +275,12 @@ def synth_heartbeat_loop(params: dict[str, Any], sample_rate: int) -> np.ndarray
 
     signal = np.zeros(n, dtype=np.float64)
     dub_offset = min(0.32, max(0.16, period * 0.27))
+    # Desplaza el primer latido al valle silencioso (~22% del periodo) para que t=0 y t=fin crucen en calma tras Vorbis.
+    phase_offset = period * 0.22
 
     # Evaluar en modo circular (incluyendo ciclo previo) para transición perfecta de fin -> inicio.
     for beat_idx in range(-1, beats):
-        beat_start = beat_idx * period
+        beat_start = beat_idx * period + phase_offset
         # Leve variación orgánica determinista manteniendo el primer y último ciclo consistentes.
         amp_scale = 1.0 + (0.04 * math.sin(beat_idx * 1.7 + seed))
         lub = _thump_at(t - beat_start, start_hz=64.0, end_hz=33.0, tau=0.085, amp=1.00 * amp_scale)
@@ -298,14 +300,8 @@ def synth_heartbeat_loop(params: dict[str, Any], sample_rate: int) -> np.ndarray
 
     mix = signal + bed
 
-    # Emparejamiento suave de frontera (2 ms) para garantizar cero clics al loopear.
-    seam = min(n // 16, max(4, int(round(sample_rate * 0.002))))
-    if seam > 1:
-        blend = np.linspace(0.0, 1.0, seam, dtype=np.float64)
-        edge_avg = 0.5 * (mix[:seam] + mix[-seam:])
-        mix[:seam] = mix[:seam] * blend + edge_avg * (1.0 - blend)
-        mix[-seam:] = mix[-seam:] * (1.0 - blend) + edge_avg * blend
-
+    # Emparejamiento suave de frontera + micro-fade (6 ms) para cruce en cero limpio tras Vorbis.
+    mix = _apply_fades(mix, sample_rate, fade_in_ms=6.0, fade_out_ms=6.0)
     return _normalize_dbfs(mix)
 
 

@@ -111,6 +111,17 @@ class TestBlenderMeshes(unittest.TestCase):
                 "seed": 303,
                 "max_triangles": 7000,
             },
+            "victorian_briefcase": {
+                "shape": "victorian_briefcase",
+                "part": "base",
+                "target_size_studs": 3.4,
+                "max_triangles": 6000,
+            },
+            "puppet_crossbar": {
+                "shape": "puppet_crossbar",
+                "target_size_studs": 34.0,
+                "max_triangles": 4800,
+            },
         }
         self.assertEqual(set(SHAPE_SCRIPTS.keys()), set(shape_cases.keys()))
 
@@ -228,6 +239,8 @@ class TestBlenderMeshes(unittest.TestCase):
             "organic_tendrils.py",
             "sculpted_spike_cluster.py",
             "cloth_ribbon.py",
+            "victorian_briefcase.py",
+            "puppet_crossbar.py",
         )
         for filename in expected_scripts:
             script_path = BLENDER_SCRIPTS_DIR / filename

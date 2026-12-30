@@ -37,6 +37,8 @@ BLENDER_SHAPE_SCRIPTS: dict[str, str] = {
     "organic_tendrils": "organic_tendrils.py",
     "sculpted_spike_cluster": "sculpted_spike_cluster.py",
     "cloth_ribbon": "cloth_ribbon.py",
+    "victorian_briefcase": "victorian_briefcase.py",
+    "puppet_crossbar": "puppet_crossbar.py",
 }
 BLENDER_TEXTURE_PATTERNS: tuple[str, ...] = (
     "abyss_smoke",
@@ -709,9 +711,11 @@ def _execute_bake_ai_mesh(req: AIMeshBakeRequest) -> Response:
 
         blender_bin = _find_blender()
         if blender_bin:
+            # NUNCA sobrescribir una textura pintada existente de Hunyuan3D/Tripo/Meshy con ruido procedural,
+            # y solo aplicar material_preset si fue pedido explícitamente cuando la malla llegó sin texturas.
             has_tex = _glb_has_embedded_images(raw_glb)
             req_preset = req.params.get("material_preset")
-            fallback_preset = req_preset if (req_preset and not has_tex) else (None if has_tex else "obsidian_veins")
+            apply_preset = req_preset if (req_preset and str(req_preset).strip().lower() != "none" and not has_tex) else None
             final_bytes = _run_roblox_optimizer(
                 blender_bin,
                 raw_glb,
@@ -719,11 +723,11 @@ def _execute_bake_ai_mesh(req: AIMeshBakeRequest) -> Response:
                 max_triangles=req.max_triangles,
                 pivot=req.pivot,
                 target_size_studs=target_size,
-                material_preset=fallback_preset,
-                primary_color=req.params.get("primary_color") if fallback_preset else None,
-                accent_color=req.params.get("accent_color") if fallback_preset else None,
-                texture_size=req.params.get("texture_size", 1024) if fallback_preset else None,
-                seed=req.seed if fallback_preset else None,
+                material_preset=apply_preset,
+                primary_color=req.params.get("primary_color") if apply_preset else None,
+                accent_color=req.params.get("accent_color") if apply_preset else None,
+                texture_size=req.params.get("texture_size", 1024) if apply_preset else None,
+                seed=req.seed if apply_preset else None,
             )
         else:
             final_bytes = _validate_glb(raw_glb.read_bytes())

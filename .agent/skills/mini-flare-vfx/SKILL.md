@@ -97,6 +97,8 @@ Genera `.glb` optimizados (eje `+Y` arriba, `DECIMATE` automático `< 10,000` tr
 | `organic_tendrils` | Zarcillos, tentáculos, raíces o energía serpentina con curvas Bézier 3D, taper y UVs continuos en longitud | `count=5`, `length=6.0`, `thickness=0.26`, `twist=2.0`, `curl=0.85`, `seed=42`, `max_triangles=8000` |
 | `sculpted_spike_cluster` | Cúmulo esculpido de garras, cristales o rocas fracturadas (`REMESH` Voxel + `DISPLACE` Voronoi/Clouds) | `count=9`, `radius=2.5`, `height=4.0`, `roughness=0.35`, `seed=42`, `max_triangles=8000` |
 | `cloth_ribbon` | Telas, capas o cintas orgánicas onduladas/rasgadas (`CLOTH` congelado en `frame` + `SOLIDIFY`) | `length=8.0`, `width=2.2`, `waves=3`, `frame=15`, `tear_amount=0.25`, `seed=42`, `max_triangles=8000` |
+| `victorian_briefcase` | Maletín ocultista victoriano hard-surface con biseles y PBR multi-material separado (cuero mate, hierro cepillado, latón envejecido `#8F7438`) | `part="base"\|"lid"`, `target_size_studs=3.4`, `texture_size=1024`, `max_triangles=6000` (en `"lid"`, el pivote queda en la bisagra trasera) |
+| `puppet_crossbar` | Cruceta monumental de marionetista en madera carbonizada mate + abrazaderas, remaches y 8 anillos de hierro oscuro | `target_size_studs=34.0`, `pivot="center"`, `texture_size=1024`, `max_triangles=4800` |
 
 **Acabado PBR horneado en Cycles + calibración de escala (`cycles_bake` + `target_size_studs`, opcional en los 3 shapes)**:
 - `target_size_studs`: número float > 0 opcional; escala uniformemente la malla para que su dimensión máxima del bounding box coincida exactamente con esa medida en studs antes de aplicar transformaciones (`Transform Apply`) y exportar el `.glb`.
@@ -336,3 +338,7 @@ Toda cinemática, expansión de dominio o habilidad épica inyectada en Roblox S
 5. **Precarga real de `MeshPart` en `ReplicatedStorage`:**
    - En Roblox, `InsertService:LoadAsset()` falla en `LocalScript` y `SpecialMesh.MeshId` no renderiza IDs de tipo `Model`.
    - Al inyectar en Studio vía MCP, inserta los modelos `.glb` subidos y guarda los **`MeshPart` reales** directamente dentro de **`ReplicatedStorage/VFX/<efecto>/Assets`** conservando intactos sus hijos `SurfaceAppearance` PBR (ColorMap, RoughnessMap, NormalMap y AlphaMode), de modo que el cliente los clone en tiempo real al instante sin errores de red ni piezas invisibles.
+
+6. **Avatar del jugador 100% intacto (Regla estricta en Fases 3 y 4):**
+   - **JAMÁS** reemplaces el avatar de Roblox del jugador por un modelo humano realista ni alteres permanentemente su apariencia.
+   - En el Look-Dev Stage y pruebas de Studio usa siempre un **rig clásico de Roblox sin modificar** (compatible con R15 y R6), aplicando únicamente `Attachment`s temporales, manipulación reversible de `Motor6D` y restauración total en `Cleanup()`.

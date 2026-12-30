@@ -368,8 +368,19 @@ class TestScaleCalibrationNormalAlphaAndPropagation(unittest.TestCase):
                 ]
 
         self.assertIn("scale_to_target_size", fn_args)
+        self.assertIn("bake_multimaterial_pbr", fn_args)
+        self.assertIn("object_has_image_textures", fn_args)
         self.assertIn("target_size_studs", fn_args["optimize_and_export"])
+        self.assertIn("preserve_existing_textures", fn_args["optimize_and_export"])
         self.assertIn("--target-size-studs", opt_source)
+        self.assertIn("--force-material-preset", opt_source)
+
+        # Nuevos scripts hard-surface multi-material (victorian_briefcase y puppet_crossbar).
+        for hs_script in ("victorian_briefcase.py", "puppet_crossbar.py"):
+            hs_path = BLENDER_SCRIPTS_DIR / hs_script
+            hs_src = hs_path.read_text(encoding="utf-8")
+            ast.parse(hs_src, filename=str(hs_path))
+            self.assertIn("bake_multimaterial_pbr", hs_src, f"Falta bake_multimaterial_pbr en {hs_script}")
         self.assertIn('type="NORMAL"', opt_source)
         self.assertIn("ShaderNodeNormalMap", opt_source)
         self.assertIn("Non-Color", opt_source)

@@ -240,8 +240,13 @@ def _run_hunyuan3d(prompt: str, raw_glb: Path, *, seed: int, tier_cfg: dict[str,
 
             paint_pipe = Hunyuan3DPaintPipeline.from_pretrained(tier_cfg["hunyuan_repo"])
             mesh = paint_pipe(mesh, image=concept_img)
+            print("[ai_mesh_runner] Pintura PBR Hunyuan3DPaintPipeline aplicada correctamente.", flush=True)
         except Exception as exc:
-            print(f"[ai_mesh_runner] Aviso: pintura PBR Hunyuan3D omitida ({exc}); se exporta malla base.")
+            print(
+                f"[ai_mesh_runner] Aviso: pintura PBR Hunyuan3D omitida ({type(exc).__name__}: {exc}); "
+                "se exporta malla base sin sobrescribir texturas con ruido procedural.",
+                flush=True,
+            )
         finally:
             release_vram(paint_pipe)
 

@@ -722,6 +722,161 @@ def bake_pbr_material(
     return True
 
 
+def object_has_image_textures(obj: bpy.types.Object) -> bool:
+    """Detecta si algún material del objeto ya posee texturas de imagen pintadas (p. ej. de Hunyuan3D/Tripo/Meshy)."""
+    for mat in obj.data.materials:
+        if mat is None or not mat.use_nodes or mat.node_tree is None:
+            continue
+        for node in mat.node_tree.nodes:
+            if node.type == "TEX_IMAGE" and getattr(node, "image", None) is not None:
+                return True
+    return False
+
+
+def bake_multimaterial_pbr(
+    obj: bpy.types.Object,
+    *,
+    texture_size: int = 1024,
+    material_name: str = "RobloxHardSurfacePBR",
+) -> bool:
+    """Hornea múltiples materiales Principled BSDF (cuero, hierro, latón, madera) en un atlas PBR limpio.
+
+    Preserva estrictamente la separación de BaseColor, Metallic, Roughness y Normal por cada parte
+    usando `EMIT` para albedo/metallic/roughness (evitando que los metales queden negros en DIFFUSE)
+    y `NORMAL` en espacio tangente para el micro-relieve de cada material.
+    """
+    mats = [m for m in obj.data.materials if m is not None and m.use_nodes and m.node_tree is not None]
+    if not mats:
+        return False
+
+    tex_res = max(256, min(2048, int(texture_size)))
+    scene = bpy.context.scene
+    _configure_cycles_for_bake(scene)
+
+    # Garantiza UVs limpios sin solapamiento para el atlas multi-material.
+    _select_only([obj], active=obj)
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="SELECT")
+    bpy.ops.uv.smart_project(angle_limit=math.radians(66.0), island_margin=0.015)
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    color_img = bpy.data.images.new(f"{material_name}_BaseColor", width=tex_res, height=tex_res, alpha=False)
+    color_img.colorspace_settings.name = "sRGB"
+
+    rough_img = bpy.data.images.new(f"{material_name}_Roughness", width=tex_res, height=tex_res, alpha=False)
+    rough_img.colorspace_settings.name = "Non-Color"
+
+    metal_img = bpy.data.images.new(f"{material_name}_Metallic", width=tex_res, height=tex_res, alpha=False)
+    metal_img.colorspace_settings.name = "Non-Color"
+
+    normal_img = bpy.data.images.new(f"{material_name}_Normal", width=tex_res, height=tex_res, alpha=False)
+    normal_img.colorspace_settings.name = "Non-Color"
+
+    # Prepara nodos auxiliares (Emission temporal + Image Texture destino) en cada material fuente.
+    mat_helpers: list[tuple[bpy.types.Material, Any, Any, Any, Any]] = []
+    for mat in mats:
+        nt = mat.node_tree
+        assert nt is not None
+        out_node = next((n for n in nt.nodes if n.type == "OUTPUT_MATERIAL"), None)
+        bsdf_node = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
+        if out_node is None or bsdf_node is None:
+            continue
+        emit_node = nt.nodes.new("ShaderNodeEmission")
+        emit_node.inputs["Strength"].default_value = 1.0
+        target_tex = nt.nodes.new("ShaderNodeTexImage")
+        mat_helpers.append((mat, nt, out_node, bsdf_node, (emit_node, target_tex)))
+
+    def _wire_channel_to_emit(channel_name: str, target_img: bpy.types.Image) -> None:
+        for _mat, nt, out_node, bsdf_node, (emit_node, target_tex) in mat_helpers:
+            target_tex.image = target_img
+            nt.nodes.active = target_tex
+            for link in list(emit_node.inputs["Color"].links):
+                nt.links.remove(link)
+            inp = bsdf_node.inputs[channel_name]
+            if inp.is_linked:
+                src_socket = inp.links[0].from_socket
+                nt.links.new(src_socket, emit_node.inputs["Color"])
+            else:
+                val = inp.default_value
+                if isinstance(val, (float, int)):
+                    fv = float(val)
+                    emit_node.inputs["Color"].default_value = (fv, fv, fv, 1.0)
+                else:
+                    emit_node.inputs["Color"].default_value = (float(val[0]), float(val[1]), float(val[2]), 1.0)
+            for link in list(out_node.inputs["Surface"].links):
+                nt.links.remove(link)
+            nt.links.new(emit_node.outputs["Emission"], out_node.inputs["Surface"])
+
+    _select_only([obj], active=obj)
+
+    # 1) BaseColor
+    _wire_channel_to_emit("Base Color", color_img)
+    bpy.ops.object.bake(type="EMIT")
+    color_img.pack()
+
+    # 2) Roughness
+    _wire_channel_to_emit("Roughness", rough_img)
+    bpy.ops.object.bake(type="EMIT")
+    rough_img.pack()
+
+    # 3) Metallic
+    _wire_channel_to_emit("Metallic", metal_img)
+    bpy.ops.object.bake(type="EMIT")
+    metal_img.pack()
+
+    # 4) Normal Map (Tangent Space) restaurando cada Principled BSDF original.
+    for _mat, nt, out_node, bsdf_node, (_emit_node, target_tex) in mat_helpers:
+        target_tex.image = normal_img
+        nt.nodes.active = target_tex
+        for link in list(out_node.inputs["Surface"].links):
+            nt.links.remove(link)
+        nt.links.new(bsdf_node.outputs["BSDF"], out_node.inputs["Surface"])
+    bpy.ops.object.bake(type="NORMAL")
+    normal_img.pack()
+
+    # 5) Un único material PBR limpio para el glTF/Roblox SurfaceAppearance.
+    final_mat = bpy.data.materials.new(name=material_name)
+    final_mat.use_nodes = True
+    fnt = final_mat.node_tree
+    assert fnt is not None
+    fnt.nodes.clear()
+
+    f_out = fnt.nodes.new("ShaderNodeOutputMaterial")
+    f_bsdf = fnt.nodes.new("ShaderNodeBsdfPrincipled")
+
+    f_color = fnt.nodes.new("ShaderNodeTexImage")
+    f_color.image = color_img
+
+    f_metal = fnt.nodes.new("ShaderNodeTexImage")
+    f_metal.image = metal_img
+
+    f_rough = fnt.nodes.new("ShaderNodeTexImage")
+    f_rough.image = rough_img
+
+    f_norm_tex = fnt.nodes.new("ShaderNodeTexImage")
+    f_norm_tex.image = normal_img
+
+    f_norm_map = fnt.nodes.new("ShaderNodeNormalMap")
+    f_norm_map.space = "TANGENT"
+    f_norm_map.inputs["Strength"].default_value = 1.0
+
+    fnt.links.new(f_color.outputs["Color"], f_bsdf.inputs["Base Color"])
+    fnt.links.new(f_metal.outputs["Color"], f_bsdf.inputs["Metallic"])
+    fnt.links.new(f_rough.outputs["Color"], f_bsdf.inputs["Roughness"])
+    fnt.links.new(f_norm_tex.outputs["Color"], f_norm_map.inputs["Color"])
+    fnt.links.new(f_norm_map.outputs["Normal"], f_bsdf.inputs["Normal"])
+    fnt.links.new(f_bsdf.outputs["BSDF"], f_out.inputs["Surface"])
+
+    old_mats = list(obj.data.materials)
+    obj.data.materials.clear()
+    obj.data.materials.append(final_mat)
+    for old_m in old_mats:
+        if old_m is not None and old_m.users == 0:
+            bpy.data.materials.remove(old_m)
+
+    return True
+
+
 def export_glb(obj: bpy.types.Object, output_path: Path | str) -> Path:
     """Exporta únicamente `obj` a formato glTF binario (`.glb`) con eje +Y arriba y texturas PBR empaquetadas."""
     target = Path(output_path).resolve()
@@ -755,8 +910,13 @@ def optimize_and_export(
     accent_color: Any = None,
     texture_size: int = 1024,
     seed: int = 42,
+    preserve_existing_textures: bool = True,
 ) -> bpy.types.Object:
-    """Pipeline completo: une, calibra escala en studs, centra pivote, decima, UVs, bake PBR+Normal+Alpha y exporta `.glb`."""
+    """Pipeline completo: une, calibra escala en studs, centra pivote, decima, UVs, bake PBR+Normal+Alpha y exporta `.glb`.
+
+    Si `preserve_existing_textures=True` (defecto), NUNCA sobrescribe una textura pintada existente
+    (por ejemplo generada por Hunyuan3D-2 / Tripo / Meshy) con un preset de ruido procedural.
+    """
     obj_list = [objects] if isinstance(objects, bpy.types.Object) else list(objects)
     mesh_obj = join_objects(obj_list, name=name)
     if target_size_studs is not None:
@@ -767,14 +927,20 @@ def optimize_and_export(
     ensure_uvs(mesh_obj)
 
     if str(material_preset or "none").strip().lower() != "none":
-        bake_pbr_material(
-            mesh_obj,
-            material_preset=material_preset,
-            primary_color=primary_color,
-            accent_color=accent_color,
-            texture_size=texture_size,
-            seed=seed,
-        )
+        if preserve_existing_textures and object_has_image_textures(mesh_obj):
+            print(
+                f"[roblox_optimizer] Conservando texturas pintadas existentes en '{name}'; "
+                f"se omite preset procedural '{material_preset}'."
+            )
+        else:
+            bake_pbr_material(
+                mesh_obj,
+                material_preset=material_preset,
+                primary_color=primary_color,
+                accent_color=accent_color,
+                texture_size=texture_size,
+                seed=seed,
+            )
 
     export_glb(mesh_obj, output_path)
     return mesh_obj
@@ -839,6 +1005,11 @@ def _cli_main() -> None:
     parser.add_argument("--accent-color", default=None, help="Color acento opcional (#RRGGBB) para grietas/vetas.")
     parser.add_argument("--texture-size", type=int, default=1024, help="Resolución de textura PBR horneada (defecto: 1024).")
     parser.add_argument("--seed", type=int, default=42, help="Semilla determinista para ruido procedural PBR.")
+    parser.add_argument(
+        "--force-material-preset",
+        action="store_true",
+        help="Permite sobrescribir texturas de imagen existentes con --material-preset (por defecto se preservan).",
+    )
     args = parser.parse_args(parse_script_args())
 
     input_file = Path(args.input_path).resolve()
@@ -859,6 +1030,7 @@ def _cli_main() -> None:
         accent_color=args.accent_color,
         texture_size=args.texture_size,
         seed=args.seed,
+        preserve_existing_textures=not args.force_material_preset,
     )
 
 
