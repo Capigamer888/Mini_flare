@@ -37,8 +37,10 @@ import roblox_optimizer  # noqa: E402
 
 
 def _srgb_hex(hex_str: str) -> tuple[float, float, float, float]:
-    rgb = roblox_optimizer._parse_hex_rgb(hex_str, (0.1, 0.1, 0.1))
-    return (rgb[0], rgb[1], rgb[2], 1.0)
+    h = hex_str.strip().lstrip("#")
+    r, g, b = (int(h[i : i + 2], 16) / 255.0 for i in (0, 2, 4))
+    to_lin = lambda c: c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+    return (to_lin(r), to_lin(g), to_lin(b), 1.0)
 
 
 def _create_matte_leather_material() -> bpy.types.Material:

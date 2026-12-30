@@ -751,7 +751,7 @@ def bake_multimaterial_pbr(
 
     tex_res = max(256, min(2048, int(texture_size)))
     scene = bpy.context.scene
-    _configure_cycles_for_bake(scene)
+    configure_cycles_bake_device(scene, samples=16)
 
     # Garantiza UVs limpios sin solapamiento para el atlas multi-material.
     _select_only([obj], active=obj)
