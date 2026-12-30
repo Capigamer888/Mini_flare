@@ -221,7 +221,9 @@ def _run_hunyuan3d(prompt: str, raw_glb: Path, *, seed: int, tier_cfg: dict[str,
                 subfolder=tier_cfg["hunyuan_subfolder"],
             )
         if device == "cuda" and hasattr(shape_pipe, "to"):
-            shape_pipe = shape_pipe.to(device)
+            moved = shape_pipe.to(device)
+            if moved is not None:
+                shape_pipe = moved
 
         generator = torch.Generator(device=device).manual_seed(seed)
         steps = 20 if tier_cfg["tier"] == "high_vram" else 10
