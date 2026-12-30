@@ -13,11 +13,13 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
+import uuid
 
 from fastapi import Depends, FastAPI, Header, HTTPException
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 import requests
 
@@ -25,7 +27,11 @@ GLB_MAGIC = b"glTF"
 PNG_PREFIX = b"\x89PNG"
 DEFAULT_BLENDER_TIMEOUT = 240.0
 DEFAULT_BLENDER_TEX_TIMEOUT = 300.0
-DEFAULT_AI_TIMEOUT = 360.0
+DEFAULT_AI_TIMEOUT = 600.0
+MAX_STORED_JOBS = 16
+
+_JOBS: dict[str, dict[str, Any]] = {}
+_JOBS_LOCK = threading.Lock()
 
 BLENDER_SHAPE_SCRIPTS: dict[str, str] = {
     "organic_tendrils": "organic_tendrils.py",
@@ -232,6 +238,84 @@ def _validate_png(data: bytes) -> bytes:
     return data
 
 
+def _want_async(prefer: Optional[str]) -> bool:
+    return bool(prefer and "respond-async" in prefer.lower())
+
+
+def _submit_async_job(fn: Callable[[], Response]) -> JSONResponse:
+    """Lanza un bake pesado en hilo de fondo y devuelve HTTP 202 con `/jobs/{job_id}` para polling corto."""
+    job_id = uuid.uuid4().hex[:16]
+    record: dict[str, Any] = {
+        "job_id": job_id,
+        "status": "running",
+        "started_at": time.monotonic(),
+    }
+    with _JOBS_LOCK:
+        while len(_JOBS) >= MAX_STORED_JOBS:
+            oldest_key = next(iter(_JOBS))
+            _JOBS.pop(oldest_key, None)
+        _JOBS[job_id] = record
+
+    def _runner() -> None:
+        try:
+            resp = fn()
+            with _JOBS_LOCK:
+                if job_id in _JOBS:
+                    _JOBS[job_id].update(
+                        {
+                            "status": "done",
+                            "content": bytes(resp.body),
+                            "media_type": resp.media_type or "application/octet-stream",
+                            "finished_at": time.monotonic(),
+                        }
+                    )
+        except HTTPException as exc:
+            with _JOBS_LOCK:
+                if job_id in _JOBS:
+                    _JOBS[job_id].update(
+                        {
+                            "status": "error",
+                            "status_code": exc.status_code,
+                            "detail": str(exc.detail),
+                            "finished_at": time.monotonic(),
+                        }
+                    )
+        except Exception as exc:
+            with _JOBS_LOCK:
+                if job_id in _JOBS:
+                    _JOBS[job_id].update(
+                        {
+                            "status": "error",
+                            "status_code": 500,
+                            "detail": f"{type(exc).__name__}: {exc}",
+                            "finished_at": time.monotonic(),
+                        }
+                    )
+
+    threading.Thread(target=_runner, daemon=True).start()
+    return JSONResponse(
+        status_code=202,
+        content={
+            "job_id": job_id,
+            "status": "running",
+            "poll_url": f"/jobs/{job_id}",
+        },
+    )
+
+
+def _glb_has_embedded_images(glb_path: Path) -> bool:
+    """Inspecciona la cabecera JSON del `.glb` para saber si ya trae texturas PBR empaquetadas."""
+    try:
+        raw = glb_path.read_bytes()
+        if len(raw) < 20 or not raw.startswith(GLB_MAGIC):
+            return False
+        json_len = int.from_bytes(raw[12:16], "little")
+        gltf = json.loads(raw[20 : 20 + json_len].decode("utf-8"))
+        return bool(gltf.get("images"))
+    except Exception:
+        return False
+
+
 def _run_roblox_optimizer(
     blender_bin: str,
     raw_input_path: Path,
@@ -240,6 +324,11 @@ def _run_roblox_optimizer(
     max_triangles: int,
     pivot: str,
     target_size_studs: Optional[float] = None,
+    material_preset: Optional[str] = None,
+    primary_color: Optional[str] = None,
+    accent_color: Optional[str] = None,
+    texture_size: Optional[int] = None,
+    seed: Optional[int] = None,
 ) -> bytes:
     optimizer = _resolve_scripts_dir() / "roblox_optimizer.py"
     if not optimizer.is_file():
@@ -261,6 +350,16 @@ def _run_roblox_optimizer(
     ]
     if target_size_studs is not None:
         cmd.extend(["--target-size-studs", str(target_size_studs)])
+    if material_preset and material_preset.strip().lower() != "none":
+        cmd.extend(["--material-preset", material_preset.strip().lower()])
+    if primary_color:
+        cmd.extend(["--primary-color", str(primary_color)])
+    if accent_color:
+        cmd.extend(["--accent-color", str(accent_color)])
+    if texture_size is not None:
+        cmd.extend(["--texture-size", str(int(texture_size))])
+    if seed is not None:
+        cmd.extend(["--seed", str(int(seed))])
     proc = subprocess.run(
         cmd,
         capture_output=True,
@@ -413,10 +512,30 @@ def health() -> dict[str, Any]:
     }
 
 
-@app.post("/bake/blender", dependencies=[Depends(verify_bearer_token)])
-@app.post("/bake/blender_meshes", dependencies=[Depends(verify_bearer_token)])
-def bake_blender(req: BlenderBakeRequest) -> Response:
-    """Ejecuta un script `bpy` de `vfxcli/generators/blender_scripts/` y devuelve el `.glb` (con PBR opcional)."""
+@app.get("/jobs/{job_id}", dependencies=[Depends(verify_bearer_token)])
+def poll_job(job_id: str) -> Response:
+    """Devuelve HTTP 202 mientras corre, HTTP 200 con `.glb`/`.png` al terminar, o el error correspondiente."""
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Trabajo '{job_id}' no encontrado o expirado.")
+        status = job["status"]
+        if status == "running":
+            elapsed = round(time.monotonic() - float(job["started_at"]), 1)
+            return JSONResponse(
+                status_code=202,
+                content={"job_id": job_id, "status": "running", "elapsed_s": elapsed},
+            )
+        if status == "error":
+            code = int(job.get("status_code", 500))
+            detail = str(job.get("detail", "Error en trabajo remoto"))
+            raise HTTPException(status_code=code, detail=detail)
+        content = bytes(job["content"])
+        media_type = str(job.get("media_type", "application/octet-stream"))
+    return Response(content=content, media_type=media_type)
+
+
+def _execute_bake_blender(req: BlenderBakeRequest) -> Response:
     script_name = BLENDER_SHAPE_SCRIPTS.get(req.shape)
     if not script_name:
         valid = ", ".join(sorted(BLENDER_SHAPE_SCRIPTS))
@@ -469,9 +588,19 @@ def bake_blender(req: BlenderBakeRequest) -> Response:
     return Response(content=glb_bytes, media_type="model/gltf-binary")
 
 
-@app.post("/bake/blender_textures", dependencies=[Depends(verify_bearer_token)])
-def bake_blender_textures(req: BlenderTextureBakeRequest) -> Response:
-    """Renderiza un flipbook volumétrico RGBA (`1024x1024`) con Blender Cycles GPU y devuelve PNG."""
+@app.post("/bake/blender", dependencies=[Depends(verify_bearer_token)])
+@app.post("/bake/blender_meshes", dependencies=[Depends(verify_bearer_token)])
+def bake_blender(
+    req: BlenderBakeRequest,
+    prefer: Optional[str] = Header(default=None),
+) -> Response:
+    """Ejecuta un script `bpy` de `vfxcli/generators/blender_scripts/` y devuelve el `.glb` (con PBR opcional)."""
+    if _want_async(prefer):
+        return _submit_async_job(lambda: _execute_bake_blender(req))
+    return _execute_bake_blender(req)
+
+
+def _execute_bake_blender_textures(req: BlenderTextureBakeRequest) -> Response:
     if req.pattern not in BLENDER_TEXTURE_PATTERNS:
         valid = ", ".join(BLENDER_TEXTURE_PATTERNS)
         raise HTTPException(
@@ -529,9 +658,18 @@ def bake_blender_textures(req: BlenderTextureBakeRequest) -> Response:
     return Response(content=png_bytes, media_type="image/png")
 
 
-@app.post("/bake/ai_mesh", dependencies=[Depends(verify_bearer_token)])
-def bake_ai_mesh(req: AIMeshBakeRequest) -> Response:
-    """Genera una escultura orgánica con `AI_MESH_COMMAND` o API 3D y la optimiza con `roblox_optimizer.py`."""
+@app.post("/bake/blender_textures", dependencies=[Depends(verify_bearer_token)])
+def bake_blender_textures(
+    req: BlenderTextureBakeRequest,
+    prefer: Optional[str] = Header(default=None),
+) -> Response:
+    """Renderiza un flipbook volumétrico RGBA (`1024x1024`) con Blender Cycles GPU y devuelve PNG."""
+    if _want_async(prefer):
+        return _submit_async_job(lambda: _execute_bake_blender_textures(req))
+    return _execute_bake_blender_textures(req)
+
+
+def _execute_bake_ai_mesh(req: AIMeshBakeRequest) -> Response:
     ai_cmd = os.environ.get("AI_MESH_COMMAND", "").strip()
     tripo_key = os.environ.get("TRIPO_API_KEY", "").strip()
     meshy_key = os.environ.get("MESHY_API_KEY", "").strip()
@@ -571,6 +709,9 @@ def bake_ai_mesh(req: AIMeshBakeRequest) -> Response:
 
         blender_bin = _find_blender()
         if blender_bin:
+            has_tex = _glb_has_embedded_images(raw_glb)
+            req_preset = req.params.get("material_preset")
+            fallback_preset = req_preset if (req_preset and not has_tex) else (None if has_tex else "obsidian_veins")
             final_bytes = _run_roblox_optimizer(
                 blender_bin,
                 raw_glb,
@@ -578,8 +719,24 @@ def bake_ai_mesh(req: AIMeshBakeRequest) -> Response:
                 max_triangles=req.max_triangles,
                 pivot=req.pivot,
                 target_size_studs=target_size,
+                material_preset=fallback_preset,
+                primary_color=req.params.get("primary_color") if fallback_preset else None,
+                accent_color=req.params.get("accent_color") if fallback_preset else None,
+                texture_size=req.params.get("texture_size", 1024) if fallback_preset else None,
+                seed=req.seed if fallback_preset else None,
             )
         else:
             final_bytes = _validate_glb(raw_glb.read_bytes())
 
     return Response(content=final_bytes, media_type="model/gltf-binary")
+
+
+@app.post("/bake/ai_mesh", dependencies=[Depends(verify_bearer_token)])
+def bake_ai_mesh(
+    req: AIMeshBakeRequest,
+    prefer: Optional[str] = Header(default=None),
+) -> Response:
+    """Genera una escultura orgánica con `AI_MESH_COMMAND` o API 3D y la optimiza con `roblox_optimizer.py`."""
+    if _want_async(prefer):
+        return _submit_async_job(lambda: _execute_bake_ai_mesh(req))
+    return _execute_bake_ai_mesh(req)

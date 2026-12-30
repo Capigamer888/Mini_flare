@@ -6,12 +6,15 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import time
 from typing import Any, Mapping, Optional
 
 import requests
 
 DEFAULT_HEALTH_TIMEOUT = 15.0
 DEFAULT_BAKE_TIMEOUT = 300.0
+DEFAULT_AI_BAKE_TIMEOUT = 600.0
+DEFAULT_POLL_INTERVAL = 3.0
 GLB_MAGIC = b"glTF"
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 PNG_PREFIX = b"\x89PNG"
@@ -287,12 +290,15 @@ def bake_remote(
     )
     headers = {
         "Accept": accept_header,
+        "Prefer": "respond-async",
         **cfg.headers(),
     }
     poster = session.post if session is not None else requests.post
+    getter = session.get if session is not None else requests.get
+    effective_timeout = max(timeout, DEFAULT_AI_BAKE_TIMEOUT) if endpoint == "ai_mesh" else timeout
 
     try:
-        response = poster(url, json=payload, headers=headers, timeout=timeout)
+        response = poster(url, json=payload, headers=headers, timeout=effective_timeout)
     except requests.RequestException as exc:
         raise RemoteRequestError(_format_connection_error(url, exc)) from exc
 
@@ -302,7 +308,54 @@ def bake_remote(
             f"Autenticación rechazada por GPU Worker ({url}, HTTP {response.status_code}): {detail}. "
             "Verifica `VFXCLI_GPU_TOKEN`."
         )
-    if not (200 <= response.status_code < 300):
+
+    if response.status_code == 202:
+        try:
+            job_meta = response.json()
+        except ValueError as exc:
+            raise RemoteRequestError(f"Respuesta HTTP 202 sin JSON válido desde {url}.") from exc
+        poll_path = job_meta.get("poll_url") or f"/jobs/{job_meta.get('job_id', '')}"
+        poll_url = poll_path if str(poll_path).startswith(("http://", "https://")) else f"{cfg.base_url}/{str(poll_path).lstrip('/')}"
+        deadline = time.monotonic() + effective_timeout
+        transient_errors = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RemoteRequestError(
+                    f"Timeout ({effective_timeout:.0f}s) esperando trabajo remoto en {poll_url}."
+                )
+            time.sleep(min(DEFAULT_POLL_INTERVAL, max(0.5, remaining)))
+            try:
+                poll_resp = getter(
+                    poll_url,
+                    headers={"Accept": accept_header, **cfg.headers()},
+                    timeout=min(30.0, max(5.0, remaining)),
+                )
+            except requests.RequestException as exc:
+                transient_errors += 1
+                if transient_errors >= 5:
+                    raise RemoteRequestError(_format_connection_error(poll_url, exc)) from exc
+                continue
+
+            if poll_resp.status_code == 202:
+                transient_errors = 0
+                continue
+            if poll_resp.status_code in (502, 503, 504):
+                transient_errors += 1
+                if transient_errors >= 5:
+                    raise RemoteRequestError(_format_http_error(poll_url, poll_resp, "Fallo en GPU Worker"))
+                continue
+            if poll_resp.status_code in (401, 403):
+                detail = _extract_error_detail(poll_resp)
+                raise RemoteAuthError(
+                    f"Autenticación rechazada por GPU Worker ({poll_url}, HTTP {poll_resp.status_code}): {detail}."
+                )
+            if not (200 <= poll_resp.status_code < 300):
+                raise RemoteRequestError(_format_http_error(poll_url, poll_resp, "Fallo en GPU Worker"))
+
+            response = poll_resp
+            break
+    elif not (200 <= response.status_code < 300):
         raise RemoteRequestError(_format_http_error(url, response, "Fallo en GPU Worker"))
 
     content_bytes = (

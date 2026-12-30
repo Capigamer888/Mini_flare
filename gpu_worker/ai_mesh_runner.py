@@ -209,17 +209,26 @@ def _run_hunyuan3d(prompt: str, raw_glb: Path, *, seed: int, tier_cfg: dict[str,
     paint_pipe = None
     mesh = None
     try:
-        shape_pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
-            tier_cfg["hunyuan_repo"],
-            subfolder=tier_cfg["hunyuan_subfolder"],
-            torch_dtype=dtype,
-        )
-        if device == "cuda":
+        try:
+            shape_pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
+                tier_cfg["hunyuan_repo"],
+                subfolder=tier_cfg["hunyuan_subfolder"],
+                torch_dtype=dtype,
+            )
+        except TypeError:
+            shape_pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
+                tier_cfg["hunyuan_repo"],
+                subfolder=tier_cfg["hunyuan_subfolder"],
+            )
+        if device == "cuda" and hasattr(shape_pipe, "to"):
             shape_pipe = shape_pipe.to(device)
 
         generator = torch.Generator(device=device).manual_seed(seed)
         steps = 20 if tier_cfg["tier"] == "high_vram" else 10
-        mesh = shape_pipe(image=concept_img, num_inference_steps=steps, generator=generator)[0]
+        try:
+            mesh = shape_pipe(image=concept_img, num_inference_steps=steps, generator=generator)[0]
+        except TypeError:
+            mesh = shape_pipe(image=concept_img, num_inference_steps=steps)[0]
     finally:
         release_vram(shape_pipe)
 
