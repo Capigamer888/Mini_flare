@@ -131,7 +131,7 @@ def cmd_bake(args: argparse.Namespace) -> int:
     targets = manifest.select_assets(only=args.only)
 
     if not targets:
-        print(f"El efecto '{manifest.name}' no tiene mallas ni texturas definidas en manifest.json.")
+        print(f"El efecto '{manifest.name}' no tiene mallas, texturas ni audios definidos en manifest.json.")
         return 0
 
     use_remote_flag = bool(getattr(args, "remote", False))
@@ -205,6 +205,7 @@ def cmd_upload(args: argparse.Namespace) -> int:
 
     upload_fn = resolve_uploader()
     uploaded_count = 0
+    quota_skipped: list[str] = []
     for asset in pending:
         assert asset.output is not None
         file_path = effect_dir / asset.output
@@ -214,13 +215,28 @@ def cmd_upload(args: argparse.Namespace) -> int:
                 f"Ejecuta primero `vfxcli bake {manifest.name} --only {asset.name}`."
             )
 
-        asset_id = upload_fn(asset, file_path)
+        try:
+            asset_id = upload_fn(asset, file_path)
+        except RuntimeError as exc:
+            if exc.__class__.__name__ == "RobloxAudioQuotaError":
+                quota_skipped.append(asset.name)
+                print(f"[WARN] Audio '{asset.name}' omitido por cuota de Roblox: {exc}")
+                continue
+            raise
+
         asset.mark_uploaded(asset_id)
         save_manifest(manifest, base_dir=args.dir)
         uploaded_count += 1
         print(f"[upload] {asset.name} -> {asset_id}")
 
-    print(f"Subida completada para '{manifest.name}': {uploaded_count} asset(s) actualizado(s) en manifest.json.")
+    if quota_skipped:
+        skipped_list = ", ".join(quota_skipped)
+        print(
+            f"[WARN] {len(quota_skipped)} audio(s) omitido(s) por límite/cuota mensual de Roblox ({skipped_list}). "
+            f"Los {uploaded_count} asset(s) subidos previamente quedaron guardados en manifest.json."
+        )
+    else:
+        print(f"Subida completada para '{manifest.name}': {uploaded_count} asset(s) actualizado(s) en manifest.json.")
     return 0
 
 
@@ -253,6 +269,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         ("trimesh", "trimesh"),
         ("Pillow", "PIL"),
         ("requests", "requests"),
+        ("soundfile", "soundfile"),
     )
     for display_name, module_name in deps:
         try:

@@ -71,6 +71,7 @@ class AIMeshBakeRequest(BaseModel):
     prompt: str = Field(..., min_length=1)
     max_triangles: int = Field(default=8000, ge=64, le=9999)
     pivot: str = Field(default="bottom", pattern="^(bottom|center)$")
+    target_size_studs: Optional[float] = Field(default=None, gt=0.0)
     seed: int = Field(default=42)
     provider: Optional[str] = Field(default=None)
     params: dict[str, Any] = Field(default_factory=dict)
@@ -238,6 +239,7 @@ def _run_roblox_optimizer(
     *,
     max_triangles: int,
     pivot: str,
+    target_size_studs: Optional[float] = None,
 ) -> bytes:
     optimizer = _resolve_scripts_dir() / "roblox_optimizer.py"
     if not optimizer.is_file():
@@ -257,6 +259,8 @@ def _run_roblox_optimizer(
         "--pivot",
         pivot,
     ]
+    if target_size_studs is not None:
+        cmd.extend(["--target-size-studs", str(target_size_studs)])
     proc = subprocess.run(
         cmd,
         capture_output=True,
@@ -278,6 +282,7 @@ def _run_ai_command_hook(
     seed: int,
     max_triangles: int,
     pivot: str,
+    target_size_studs: Optional[float] = None,
 ) -> Path:
     """Ejecuta `AI_MESH_COMMAND` sin shell=True sustituyendo placeholders de forma segura."""
     tokens = shlex.split(command_template)
@@ -287,6 +292,7 @@ def _run_ai_command_hook(
         "{seed}": str(seed),
         "{max_triangles}": str(max_triangles),
         "{pivot}": pivot,
+        "{target_size_studs}": "" if target_size_studs is None else str(target_size_studs),
     }
     cmd: list[str] = []
     for token in tokens:
@@ -531,6 +537,10 @@ def bake_ai_mesh(req: AIMeshBakeRequest) -> Response:
     meshy_key = os.environ.get("MESHY_API_KEY", "").strip()
     requested_provider = (req.provider or "").strip().lower()
 
+    target_size = req.target_size_studs
+    if target_size is None and req.params.get("target_size_studs") is not None:
+        target_size = float(req.params["target_size_studs"])
+
     with tempfile.TemporaryDirectory(prefix="vfxcli_worker_ai_") as tmp_dir:
         tmp = Path(tmp_dir)
         raw_glb = tmp / "raw_mesh.glb"
@@ -544,6 +554,7 @@ def bake_ai_mesh(req: AIMeshBakeRequest) -> Response:
                 seed=req.seed,
                 max_triangles=req.max_triangles,
                 pivot=req.pivot,
+                target_size_studs=target_size,
             )
         elif (requested_provider == "tripo" or (not requested_provider or requested_provider == "remote")) and tripo_key:
             raw_glb.write_bytes(_generate_via_tripo_api(req.prompt, req.seed, tripo_key))
@@ -566,6 +577,7 @@ def bake_ai_mesh(req: AIMeshBakeRequest) -> Response:
                 opt_glb,
                 max_triangles=req.max_triangles,
                 pivot=req.pivot,
+                target_size_studs=target_size,
             )
         else:
             final_bytes = _validate_glb(raw_glb.read_bytes())

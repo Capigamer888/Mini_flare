@@ -81,11 +81,26 @@ def _validate_params(params: dict[str, Any]) -> dict[str, Any]:
         valid = ", ".join(VALID_PROVIDERS)
         raise ValueError(f"Proveedor AI Mesh inválido: {provider!r}. Valores soportados: {valid}.")
 
+    raw_target_size = params.get("target_size_studs")
+    target_size_studs: Optional[float] = None
+    if raw_target_size is not None:
+        if isinstance(raw_target_size, bool):
+            raise ValueError("El parámetro 'target_size_studs' debe ser un número positivo.")
+        try:
+            target_size_studs = float(raw_target_size)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"El parámetro 'target_size_studs' debe ser numérico (recibido: {raw_target_size!r})."
+            ) from exc
+        if target_size_studs <= 0:
+            raise ValueError("'target_size_studs' debe ser mayor que 0.")
+
     return {
         **params,
         "prompt": prompt.strip(),
         "max_triangles": max_triangles,
         "pivot": pivot,
+        "target_size_studs": target_size_studs,
         "seed": seed,
         "provider": provider,
     }
@@ -97,6 +112,7 @@ def _optimize_with_local_blender_if_available(
     *,
     max_triangles: int,
     pivot: str,
+    target_size_studs: Optional[float] = None,
     env: Optional[Mapping[str, str]] = None,
     env_file: Optional[Path | str] = None,
 ) -> Path:
@@ -132,6 +148,8 @@ def _optimize_with_local_blender_if_available(
             "--pivot",
             pivot,
         ]
+        if target_size_studs is not None:
+            cmd.extend(["--target-size-studs", str(target_size_studs)])
         proc = subprocess.run(
             cmd,
             capture_output=True,
@@ -336,6 +354,7 @@ def generate(
                 target,
                 max_triangles=normalized["max_triangles"],
                 pivot=normalized["pivot"],
+                target_size_studs=normalized["target_size_studs"],
                 env=merged_env,
                 env_file=env_file,
             )
@@ -363,6 +382,7 @@ def generate(
                 target,
                 max_triangles=normalized["max_triangles"],
                 pivot=normalized["pivot"],
+                target_size_studs=normalized["target_size_studs"],
                 env=merged_env,
                 env_file=env_file,
             )

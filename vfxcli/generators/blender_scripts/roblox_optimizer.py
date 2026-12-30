@@ -1,8 +1,8 @@
-"""Utilidad reutilizable y script CLI de Blender 4.x para optimizar, hornear PBR y exportar `.glb` a Roblox.
+"""Utilidad reutilizable y script CLI de Blender 4.x para optimizar, calibrar escala, hornear PBR y exportar `.glb` a Roblox.
 
 Uso directo como CLI headless:
     blender --background --factory-startup --python roblox_optimizer.py -- input.glb output.glb
-    blender --background --factory-startup --python roblox_optimizer.py -- input.glb output.glb --max-triangles 8000 --pivot bottom
+    blender --background --factory-startup --python roblox_optimizer.py -- input.glb output.glb --max-triangles 8000 --pivot bottom --target-size-studs 12.0
     blender --background --factory-startup --python roblox_optimizer.py -- input.glb output.glb --material-preset obsidian_veins
 """
 
@@ -13,11 +13,12 @@ import json
 import math
 from pathlib import Path
 import sys
-from typing import Any, Iterable
+from typing import Any, Iterable, Optional
 
 import bmesh
 import bpy
 from mathutils import Vector
+import numpy as np
 
 DEFAULT_MAX_TRIANGLES = 8000
 ROBLOX_HARD_TRIANGLE_LIMIT = 9999
@@ -33,9 +34,12 @@ _PRESET_DEFAULTS: dict[str, dict[str, Any]] = {
         "roughness_max": 0.52,
         "vein_scale": 9.5,
         "noise_scale": 5.5,
+        "bump_strength": 0.65,
         "edge_brighten": 0.14,
         "accent_in_crevices": 0.85,
         "accent_in_veins": 0.90,
+        "has_alpha": False,
+        "alpha_mode": "OPAQUE",
     },
     "tattered_shadow": {
         "primary": "#12141A",
@@ -45,9 +49,12 @@ _PRESET_DEFAULTS: dict[str, dict[str, Any]] = {
         "roughness_max": 0.96,
         "vein_scale": 6.5,
         "noise_scale": 8.0,
+        "bump_strength": 0.45,
         "edge_brighten": 0.28,
         "accent_in_crevices": 0.25,
         "accent_in_veins": 0.45,
+        "has_alpha": True,
+        "alpha_mode": "BLEND",
     },
     "bone_porcelain": {
         "primary": "#D9D0C2",
@@ -57,9 +64,12 @@ _PRESET_DEFAULTS: dict[str, dict[str, Any]] = {
         "roughness_max": 0.48,
         "vein_scale": 11.5,
         "noise_scale": 6.0,
+        "bump_strength": 0.52,
         "edge_brighten": 0.10,
         "accent_in_crevices": 0.78,
         "accent_in_veins": 0.82,
+        "has_alpha": False,
+        "alpha_mode": "OPAQUE",
     },
     "cursed_gold": {
         "primary": "#B89238",
@@ -69,9 +79,12 @@ _PRESET_DEFAULTS: dict[str, dict[str, Any]] = {
         "roughness_max": 0.68,
         "vein_scale": 7.5,
         "noise_scale": 7.0,
+        "bump_strength": 0.58,
         "edge_brighten": 0.22,
         "accent_in_crevices": 0.82,
         "accent_in_veins": 0.65,
+        "has_alpha": False,
+        "alpha_mode": "OPAQUE",
     },
 }
 
@@ -207,6 +220,30 @@ def join_objects(objects: list[bpy.types.Object], name: str = "VFXMesh") -> bpy.
     return merged
 
 
+def scale_to_target_size(obj: bpy.types.Object, target_size_studs: float) -> float:
+    """Escala uniformemente la malla para que su dimensión máxima del bounding box iguale `target_size_studs`."""
+    target = float(target_size_studs)
+    if not math.isfinite(target) or target <= 0.0:
+        raise ValueError(f"'target_size_studs' debe ser un número finito mayor que 0 (recibido: {target_size_studs!r}).")
+
+    apply_transforms(obj)
+    world_corners = [obj.matrix_world @ Vector(corner) for corner in obj.bound_box]
+    if not world_corners:
+        return 1.0
+
+    xs = [c.x for c in world_corners]
+    ys = [c.y for c in world_corners]
+    zs = [c.z for c in world_corners]
+    max_dim = max(max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs))
+    if max_dim <= 1e-6:
+        return 1.0
+
+    factor = target / max_dim
+    obj.scale = Vector((factor, factor, factor))
+    apply_transforms(obj)
+    return factor
+
+
 def set_pivot(obj: bpy.types.Object, pivot: str = "bottom") -> None:
     """Centra el origen del objeto en su centro geométrico (`center`) o en su base (`bottom`)."""
     if pivot not in VALID_PIVOTS:
@@ -302,13 +339,15 @@ def configure_cycles_bake_device(scene: bpy.types.Scene, *, samples: int = 16) -
     scene.cycles.max_bounces = 2
     scene.render.bake.margin = 4
     scene.render.bake.use_clear = True
+    scene.render.bake.normal_space = "TANGENT"
 
     using_gpu = False
     try:
         cycles_addon = bpy.context.preferences.addons.get("cycles")
         if cycles_addon is not None:
             prefs = cycles_addon.preferences
-            for device_type in ("CUDA", "OPTIX", "HIP", "METAL"):
+            device_order = ("CUDA", "OPTIX") if sys.platform != "darwin" else ("METAL",)
+            for device_type in device_order:
                 try:
                     prefs.compute_device_type = device_type
                     if hasattr(prefs, "get_devices"):
@@ -333,6 +372,43 @@ def configure_cycles_bake_device(scene: bpy.types.Scene, *, samples: int = 16) -
     return using_gpu
 
 
+def _merge_alpha_into_color_image(color_img: bpy.types.Image, alpha_img: bpy.types.Image) -> None:
+    """Combina el canal R de `alpha_img` como canal Alpha de `color_img` (RGBA) antes de empaquetar."""
+    w, h = color_img.size[0], color_img.size[1]
+    n_pixels = w * h
+    c_buf = np.empty(n_pixels * 4, dtype=np.float32)
+    a_buf = np.empty(n_pixels * 4, dtype=np.float32)
+    color_img.pixels.foreach_get(c_buf)
+    alpha_img.pixels.foreach_get(a_buf)
+
+    c_rgba = c_buf.reshape((n_pixels, 4))
+    a_rgba = a_buf.reshape((n_pixels, 4))
+    c_rgba[:, 3] = np.clip(a_rgba[:, 0], 0.0, 1.0)
+    color_img.pixels.foreach_set(c_rgba.ravel())
+
+
+def _configure_material_alpha_mode(mat: bpy.types.Material, alpha_mode: str) -> None:
+    """Configura transparencia (`BLEND` o `CLIP`) de forma compatible con Blender 4.2 y 5.x + glTF."""
+    mode = alpha_mode.upper()
+    if mode not in ("BLEND", "CLIP"):
+        return
+    if hasattr(mat, "blend_method"):
+        try:
+            mat.blend_method = mode
+        except Exception:
+            pass
+    if mode == "CLIP" and hasattr(mat, "alpha_threshold"):
+        try:
+            mat.alpha_threshold = 0.45
+        except Exception:
+            pass
+    if hasattr(mat, "surface_render_method"):
+        try:
+            mat.surface_render_method = "BLENDED" if mode == "BLEND" else "DITHERED"
+        except Exception:
+            pass
+
+
 def bake_pbr_material(
     obj: bpy.types.Object,
     *,
@@ -342,8 +418,10 @@ def bake_pbr_material(
     texture_size: int = 1024,
     seed: int = 42,
     samples: int = 16,
+    enable_alpha: Optional[bool] = None,
+    alpha_mode: Optional[str] = None,
 ) -> bool:
-    """Construye shader procedural (AO + Pointiness + Noise + Voronoi), hornea Color+Roughness en Cycles y empaqueta en `.glb`."""
+    """Hornea mapas PBR (Color + Alpha opcional, Roughness y Normal Map Tangent Space) en Cycles y los empaqueta en `.glb`."""
     preset = str(material_preset or "none").strip().lower()
     if preset == "none" or not preset:
         return False
@@ -356,14 +434,19 @@ def bake_pbr_material(
     accent_rgb = parse_color_linear(accent_color, cfg["accent"])
     edge_rgb = tuple(min(1.0, c + cfg["edge_brighten"]) for c in primary_rgb)
     tex_dim = max(256, min(2048, int(texture_size)))
+    bake_alpha = bool(cfg["has_alpha"]) if enable_alpha is None else bool(enable_alpha)
+    resolved_alpha_mode = (alpha_mode or str(cfg.get("alpha_mode", "BLEND"))).upper()
 
-    # UVs sin solapamiento entre islas para un bakeo limpio sin sangrado.
+    # UVs sin solapamiento entre islas para un bakeo limpio de Color, Roughness, Normal y Alpha.
     ensure_uvs(obj, force_unwrap=True)
     scene = bpy.context.scene
     used_gpu = configure_cycles_bake_device(scene, samples=samples)
-    print(f"[cycles_bake] preset={preset} size={tex_dim} samples={samples} gpu={used_gpu}")
+    print(
+        f"[cycles_bake] preset={preset} size={tex_dim} samples={samples} "
+        f"normal=True alpha={bake_alpha}({resolved_alpha_mode}) gpu={used_gpu}"
+    )
 
-    # 1) Material procedural temporal con AO, Geometry(Pointiness), Noise y Voronoi.
+    # 1) Material procedural temporal con AO, Geometry(Pointiness), Noise, Voronoi y Bump.
     src_mat = bpy.data.materials.new(name=f"Procedural_{preset}")
     src_mat.use_nodes = True
     nt = src_mat.node_tree
@@ -373,6 +456,9 @@ def bake_pbr_material(
     out_node = nt.nodes.new("ShaderNodeOutputMaterial")
     emit_node = nt.nodes.new("ShaderNodeEmission")
     emit_node.inputs["Strength"].default_value = 1.0
+
+    # Principled BSDF temporal para hornear Normal Map desde los nodos de Bump.
+    src_bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
 
     tex_coord = nt.nodes.new("ShaderNodeTexCoord")
     mapping = nt.nodes.new("ShaderNodeMapping")
@@ -422,13 +508,11 @@ def bake_pbr_material(
     pointy_map.inputs["To Min"].default_value = 0.0
     pointy_map.inputs["To Max"].default_value = 0.75
 
-    # Mezcla de base + desgaste en aristas + ruido sutil.
     base_edge_mix = nt.nodes.new("ShaderNodeMix")
     base_edge_mix.data_type = "RGBA"
     base_edge_mix.inputs[6].default_value = (primary_rgb[0], primary_rgb[1], primary_rgb[2], 1.0)
     base_edge_mix.inputs[7].default_value = (edge_rgb[0], edge_rgb[1], edge_rgb[2], 1.0)
 
-    # Combina hendiduras AO + vetas Voronoi para aplicar el color acento en grietas.
     accent_mask = nt.nodes.new("ShaderNodeMath")
     accent_mask.operation = "MAXIMUM"
     accent_mask.use_clamp = True
@@ -449,9 +533,43 @@ def bake_pbr_material(
     rough_range.inputs["To Min"].default_value = float(cfg["roughness_min"])
     rough_range.inputs["To Max"].default_value = float(cfg["roughness_max"])
 
+    # Relieve procedural (Noise - grietas Voronoi) -> Bump -> Normal Map Tangent Space.
+    height_sub = nt.nodes.new("ShaderNodeMath")
+    height_sub.operation = "SUBTRACT"
+
+    vein_depth = nt.nodes.new("ShaderNodeMath")
+    vein_depth.operation = "MULTIPLY"
+    vein_depth.inputs[1].default_value = 0.65
+
+    bump_node = nt.nodes.new("ShaderNodeBump")
+    bump_node.inputs["Strength"].default_value = float(cfg["bump_strength"])
+    bump_node.inputs["Distance"].default_value = 0.08
+
+    # Máscara procedural de desgarros/jirones para presets con canal Alpha (`tattered_shadow`).
+    tear_noise = nt.nodes.new("ShaderNodeTexNoise")
+    tear_noise.inputs["Scale"].default_value = 4.5
+    tear_noise.inputs["Detail"].default_value = 6.0
+    tear_noise.inputs["Roughness"].default_value = 0.68
+    tear_noise.inputs["Distortion"].default_value = 0.65
+
+    alpha_combine = nt.nodes.new("ShaderNodeMath")
+    alpha_combine.operation = "SUBTRACT"
+
+    edge_fray_mul = nt.nodes.new("ShaderNodeMath")
+    edge_fray_mul.operation = "MULTIPLY"
+    edge_fray_mul.inputs[1].default_value = 0.48
+
+    alpha_ramp = nt.nodes.new("ShaderNodeMapRange")
+    alpha_ramp.clamp = True
+    alpha_ramp.inputs["From Min"].default_value = 0.22
+    alpha_ramp.inputs["From Max"].default_value = 0.56
+    alpha_ramp.inputs["To Min"].default_value = 0.0
+    alpha_ramp.inputs["To Max"].default_value = 1.0
+
     nt.links.new(tex_coord.outputs["Object"], mapping.inputs["Vector"])
     nt.links.new(mapping.outputs["Vector"], noise_node.inputs["Vector"])
     nt.links.new(mapping.outputs["Vector"], voronoi_node.inputs["Vector"])
+    nt.links.new(mapping.outputs["Vector"], tear_noise.inputs["Vector"])
 
     nt.links.new(ao_node.outputs["AO"], crevice_map.inputs["Value"])
     nt.links.new(voronoi_node.outputs["Distance"], vein_map.inputs["Value"])
@@ -468,26 +586,81 @@ def bake_pbr_material(
     nt.links.new(crevice_map.outputs["Result"], rough_combine.inputs[2])
     nt.links.new(rough_combine.outputs["Value"], rough_range.inputs["Value"])
 
-    # Nodos de destino de imagen para bakeo Cycles.
-    color_img = bpy.data.images.new(name=f"{obj.name}_{preset}_Color", width=tex_dim, height=tex_dim, alpha=False)
+    nt.links.new(vein_map.outputs["Result"], vein_depth.inputs[0])
+    nt.links.new(noise_node.outputs["Fac"], height_sub.inputs[0])
+    nt.links.new(vein_depth.outputs["Value"], height_sub.inputs[1])
+    nt.links.new(height_sub.outputs["Value"], bump_node.inputs["Height"])
+    nt.links.new(bump_node.outputs["Normal"], src_bsdf.inputs["Normal"])
+
+    nt.links.new(pointy_map.outputs["Result"], edge_fray_mul.inputs[0])
+    nt.links.new(tear_noise.outputs["Fac"], alpha_combine.inputs[0])
+    nt.links.new(edge_fray_mul.outputs["Value"], alpha_combine.inputs[1])
+    nt.links.new(alpha_combine.outputs["Value"], alpha_ramp.inputs["Value"])
+
+    # Imágenes destino para Cycles Bake (Color RGBA si hay alpha, Roughness Non-Color, Normal Non-Color).
+    color_img = bpy.data.images.new(
+        name=f"{obj.name}_{preset}_Color",
+        width=tex_dim,
+        height=tex_dim,
+        alpha=bake_alpha,
+    )
     color_img.colorspace_settings.name = "sRGB"
-    rough_img = bpy.data.images.new(name=f"{obj.name}_{preset}_Roughness", width=tex_dim, height=tex_dim, alpha=False)
+
+    rough_img = bpy.data.images.new(
+        name=f"{obj.name}_{preset}_Roughness",
+        width=tex_dim,
+        height=tex_dim,
+        alpha=False,
+    )
     rough_img.colorspace_settings.name = "Non-Color"
+
+    normal_img = bpy.data.images.new(
+        name=f"{obj.name}_{preset}_Normal",
+        width=tex_dim,
+        height=tex_dim,
+        alpha=False,
+    )
+    normal_img.colorspace_settings.name = "Non-Color"
+
+    alpha_tmp_img: Optional[bpy.types.Image] = None
+    alpha_target = None
+    if bake_alpha:
+        alpha_tmp_img = bpy.data.images.new(
+            name=f"{obj.name}_{preset}_AlphaTmp",
+            width=tex_dim,
+            height=tex_dim,
+            alpha=False,
+        )
+        alpha_tmp_img.colorspace_settings.name = "Non-Color"
+        alpha_target = nt.nodes.new("ShaderNodeTexImage")
+        alpha_target.image = alpha_tmp_img
 
     color_target = nt.nodes.new("ShaderNodeTexImage")
     color_target.image = color_img
     rough_target = nt.nodes.new("ShaderNodeTexImage")
     rough_target.image = rough_img
+    normal_target = nt.nodes.new("ShaderNodeTexImage")
+    normal_target.image = normal_img
 
     obj.data.materials.clear()
     obj.data.materials.append(src_mat)
     _select_only([obj], active=obj)
 
-    # 2) Bake de mapa de Color (vía EMIT para fidelidad exacta incluso en metales como cursed_gold).
+    # 2) Bake de mapa de Color (vía EMIT para precisión exacta en metales y dielectrics).
     nt.links.new(final_color_mix.outputs[2], emit_node.inputs["Color"])
     nt.links.new(emit_node.outputs["Emission"], out_node.inputs["Surface"])
     nt.nodes.active = color_target
     bpy.ops.object.bake(type="EMIT")
+
+    # 2b) Bake de canal Alpha (jirones/desgarros orgánicos) y fusión en el canal alfa de Color.
+    if bake_alpha and alpha_tmp_img is not None and alpha_target is not None:
+        for link in list(emit_node.inputs["Color"].links):
+            nt.links.remove(link)
+        nt.links.new(alpha_ramp.outputs["Result"], emit_node.inputs["Color"])
+        nt.nodes.active = alpha_target
+        bpy.ops.object.bake(type="EMIT")
+        _merge_alpha_into_color_image(color_img, alpha_tmp_img)
+
     color_img.pack()
 
     # 3) Bake de mapa de Roughness.
@@ -498,7 +671,15 @@ def bake_pbr_material(
     bpy.ops.object.bake(type="EMIT")
     rough_img.pack()
 
-    # 4) Material PBR final limpio conectado únicamente a las texturas empaquetadas.
+    # 4) Bake de Normal Map en espacio tangente (`NORMAL`, Tangent Space, Non-Color).
+    for link in list(out_node.inputs["Surface"].links):
+        nt.links.remove(link)
+    nt.links.new(src_bsdf.outputs["BSDF"], out_node.inputs["Surface"])
+    nt.nodes.active = normal_target
+    bpy.ops.object.bake(type="NORMAL")
+    normal_img.pack()
+
+    # 5) Material PBR final limpio conectado únicamente a las texturas empaquetadas.
     baked_mat = bpy.data.materials.new(name=f"RobloxPBR_{preset}")
     baked_mat.use_nodes = True
     bnt = baked_mat.node_tree
@@ -515,14 +696,28 @@ def bake_pbr_material(
     b_rough = bnt.nodes.new("ShaderNodeTexImage")
     b_rough.image = rough_img
 
+    b_norm_tex = bnt.nodes.new("ShaderNodeTexImage")
+    b_norm_tex.image = normal_img
+
+    b_norm_map = bnt.nodes.new("ShaderNodeNormalMap")
+    b_norm_map.space = "TANGENT"
+    b_norm_map.inputs["Strength"].default_value = 1.0
+
     bnt.links.new(b_color.outputs["Color"], bsdf.inputs["Base Color"])
+    if bake_alpha:
+        bnt.links.new(b_color.outputs["Alpha"], bsdf.inputs["Alpha"])
+        _configure_material_alpha_mode(baked_mat, resolved_alpha_mode)
     bnt.links.new(b_rough.outputs["Color"], bsdf.inputs["Roughness"])
+    bnt.links.new(b_norm_tex.outputs["Color"], b_norm_map.inputs["Color"])
+    bnt.links.new(b_norm_map.outputs["Normal"], bsdf.inputs["Normal"])
     bnt.links.new(bsdf.outputs["BSDF"], b_out.inputs["Surface"])
 
     obj.data.materials.clear()
     obj.data.materials.append(baked_mat)
     if src_mat.users == 0:
         bpy.data.materials.remove(src_mat)
+    if alpha_tmp_img is not None and alpha_tmp_img.users == 0:
+        bpy.data.images.remove(alpha_tmp_img)
 
     return True
 
@@ -554,15 +749,18 @@ def optimize_and_export(
     max_triangles: int = DEFAULT_MAX_TRIANGLES,
     pivot: str = "bottom",
     name: str = "VFXMesh",
+    target_size_studs: Optional[float] = None,
     material_preset: str = "none",
     primary_color: Any = None,
     accent_color: Any = None,
     texture_size: int = 1024,
     seed: int = 42,
 ) -> bpy.types.Object:
-    """Pipeline completo: convierte, une, aplica transformaciones, centra pivote, decima, UVs, bake PBR opcional y exporta `.glb`."""
+    """Pipeline completo: une, calibra escala en studs, centra pivote, decima, UVs, bake PBR+Normal+Alpha y exporta `.glb`."""
     obj_list = [objects] if isinstance(objects, bpy.types.Object) else list(objects)
     mesh_obj = join_objects(obj_list, name=name)
+    if target_size_studs is not None:
+        scale_to_target_size(mesh_obj, target_size_studs)
     set_pivot(mesh_obj, pivot=pivot)
     decimate_if_needed(mesh_obj, max_triangles=max_triangles)
     recalculate_normals_outward(mesh_obj)
@@ -609,7 +807,7 @@ def _import_mesh_file(input_path: Path) -> list[bpy.types.Object]:
 def _cli_main() -> None:
     parser = argparse.ArgumentParser(
         prog="roblox_optimizer.py",
-        description="Optimiza una malla 3D para Roblox (< 10,000 tris, UVs, normales, pivote, PBR opcional) y exporta .glb.",
+        description="Optimiza una malla 3D para Roblox (< 10,000 tris, escala exacta en studs, UVs, PBR+Normal) y exporta .glb.",
     )
     parser.add_argument("input_path", help="Ruta al archivo de entrada (.glb, .gltf, .obj o .fbx).")
     parser.add_argument("output_path", help="Ruta del archivo .glb optimizado de salida.")
@@ -626,10 +824,16 @@ def _cli_main() -> None:
         help="Posición del origen: 'bottom' (base) o 'center' (centro geométrico).",
     )
     parser.add_argument(
+        "--target-size-studs",
+        type=float,
+        default=None,
+        help="Escala uniformemente la malla para que su dimensión máxima coincida con este tamaño en studs.",
+    )
+    parser.add_argument(
         "--material-preset",
         choices=VALID_MATERIAL_PRESETS,
         default="none",
-        help="Preset PBR procedural a hornear en Cycles y empaquetar dentro del .glb (defecto: none).",
+        help="Preset PBR procedural a hornear en Cycles (Color, Roughness, Normal, Alpha) y empaquetar en .glb.",
     )
     parser.add_argument("--primary-color", default=None, help="Color base opcional (#RRGGBB) para material_preset.")
     parser.add_argument("--accent-color", default=None, help="Color acento opcional (#RRGGBB) para grietas/vetas.")
@@ -649,6 +853,7 @@ def _cli_main() -> None:
         max_triangles=args.max_triangles,
         pivot=args.pivot,
         name=input_file.stem,
+        target_size_studs=args.target_size_studs,
         material_preset=args.material_preset,
         primary_color=args.primary_color,
         accent_color=args.accent_color,

@@ -12,8 +12,9 @@ from typing import Any, Optional, Union
 DEFAULT_EFFECTS_DIR = "effects"
 MANIFEST_FILENAME = "manifest.json"
 DEFAULT_VERSION = "0.1.0"
-EFFECT_SUBDIRS = ("meshes", "textures", "luau")
+EFFECT_SUBDIRS = ("meshes", "textures", "audio", "luau")
 VALID_MESH_EXTENSIONS = (".obj", ".glb", ".fbx")
+VALID_AUDIO_EXTENSIONS = (".ogg", ".mp3", ".wav")
 GLB_DEFAULT_GENERATORS = ("blender_meshes", "ai_mesh")
 VALID_TEXTURE_KINDS = ("texture", "flipbook")
 
@@ -247,7 +248,54 @@ class TextureEntry(AssetEntry):
         )
 
 
-ManifestAsset = Union[MeshEntry, TextureEntry]
+@dataclass
+class AudioEntry(AssetEntry):
+    """Representa un archivo de audio SFX (.ogg, .mp3 o .wav) en el manifiesto."""
+
+    def __post_init__(self) -> None:
+        self._validate_common(default_subdir="audio", default_ext="ogg")
+        assert self.output is not None
+        ext = Path(self.output).suffix.lower()
+        if ext not in VALID_AUDIO_EXTENSIONS:
+            valid = ", ".join(VALID_AUDIO_EXTENSIONS)
+            raise InvalidManifestError(
+                f"La extensión '{ext}' del audio '{self.name}' no es válida. "
+                f"Usa una de: {valid}."
+            )
+
+    @property
+    def asset_type(self) -> str:
+        return "audio"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "generator": self.generator,
+            "params": self.params,
+            "output": self.output,
+            "generator_hash": self.generator_hash,
+            "asset_id": self.asset_id,
+            "uploaded_hash": self.uploaded_hash,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AudioEntry:
+        if not isinstance(data, dict):
+            raise InvalidManifestError("Cada entrada en 'audio' debe ser un objeto JSON.")
+        if "name" not in data or "generator" not in data:
+            raise InvalidManifestError("Cada audio debe incluir los campos 'name' y 'generator'.")
+        return cls(
+            name=data["name"],
+            generator=data["generator"],
+            params=dict(data.get("params", {})),
+            output=data.get("output"),
+            generator_hash=data.get("generator_hash"),
+            asset_id=data.get("asset_id"),
+            uploaded_hash=data.get("uploaded_hash"),
+        )
+
+
+ManifestAsset = Union[MeshEntry, TextureEntry, AudioEntry]
 
 
 @dataclass
@@ -258,6 +306,7 @@ class EffectManifest:
     version: str = DEFAULT_VERSION
     meshes: list[MeshEntry] = field(default_factory=list)
     textures: list[TextureEntry] = field(default_factory=list)
+    audio: list[AudioEntry] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         validate_slug(self.name, label="nombre de efecto")
@@ -267,6 +316,8 @@ class EffectManifest:
             raise InvalidManifestError("El campo 'meshes' debe ser una lista de MeshEntry.")
         if not isinstance(self.textures, list) or not all(isinstance(t, TextureEntry) for t in self.textures):
             raise InvalidManifestError("El campo 'textures' debe ser una lista de TextureEntry.")
+        if not isinstance(self.audio, list) or not all(isinstance(a, AudioEntry) for a in self.audio):
+            raise InvalidManifestError("El campo 'audio' debe ser una lista de AudioEntry.")
         self._validate_unique_asset_names()
 
     def _validate_unique_asset_names(self) -> None:
@@ -279,8 +330,8 @@ class EffectManifest:
             seen.add(asset.name)
 
     def all_assets(self) -> list[ManifestAsset]:
-        """Devuelve todas las mallas y texturas/flipbooks del manifiesto."""
-        return [*self.meshes, *self.textures]
+        """Devuelve todas las mallas, texturas/flipbooks y audios del manifiesto."""
+        return [*self.meshes, *self.textures, *self.audio]
 
     def get_asset(self, asset_name: str) -> ManifestAsset:
         """Busca un asset por su nombre único dentro del efecto."""
@@ -324,6 +375,14 @@ class EffectManifest:
             )
         self.textures.append(entry)
 
+    def add_audio(self, entry: AudioEntry) -> None:
+        """Añade un asset de audio verificando que su nombre sea único."""
+        if any(asset.name == entry.name for asset in self.all_assets()):
+            raise InvalidManifestError(
+                f"Ya existe un asset llamado '{entry.name}' en el efecto '{self.name}'."
+            )
+        self.audio.append(entry)
+
     def to_dict(self) -> dict[str, Any]:
         """Serializa el manifiesto a un diccionario listo para JSON."""
         return {
@@ -331,6 +390,7 @@ class EffectManifest:
             "version": self.version,
             "meshes": [mesh.to_dict() for mesh in self.meshes],
             "textures": [texture.to_dict() for texture in self.textures],
+            "audio": [audio.to_dict() for audio in self.audio],
         }
 
     @classmethod
@@ -343,16 +403,20 @@ class EffectManifest:
 
         raw_meshes = data.get("meshes", [])
         raw_textures = data.get("textures", [])
+        raw_audio = data.get("audio", [])
         if not isinstance(raw_meshes, list):
             raise InvalidManifestError("El campo 'meshes' debe ser una lista JSON.")
         if not isinstance(raw_textures, list):
             raise InvalidManifestError("El campo 'textures' debe ser una lista JSON.")
+        if not isinstance(raw_audio, list):
+            raise InvalidManifestError("El campo 'audio' debe ser una lista JSON.")
 
         return cls(
             name=data["name"],
             version=data.get("version", DEFAULT_VERSION),
             meshes=[MeshEntry.from_dict(item) for item in raw_meshes],
             textures=[TextureEntry.from_dict(item) for item in raw_textures],
+            audio=[AudioEntry.from_dict(item) for item in raw_audio],
         )
 
     def save(self, path: Union[Path, str]) -> Path:

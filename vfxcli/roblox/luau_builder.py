@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from vfxcli.manifest import EffectManifest, MeshEntry, TextureEntry
+from vfxcli.manifest import AudioEntry, EffectManifest, MeshEntry, TextureEntry
 
 PLACEHOLDER_ASSET_ID = "rbxassetid://0"
 MAIN_SCRIPT_NAME = "Main.lua"
@@ -105,10 +105,35 @@ def _format_textures_table(textures: list[TextureEntry]) -> str:
     return "\n".join(lines)
 
 
+def _format_audio_table(audio_entries: list[AudioEntry]) -> str:
+    if not audio_entries:
+        return "\taudio = {},"
+
+    lines = ["\taudio = {"]
+    for audio in audio_entries:
+        asset_id = audio.asset_id or PLACEHOLDER_ASSET_ID
+        pattern = str(audio.params.get("pattern", ""))
+        looped = bool(audio.params.get("looped", pattern == "heartbeat_loop"))
+        looped_lua = "true" if looped else "false"
+        lines.extend(
+            [
+                f"\t\t[{_lua_str(audio.name)}] = {{",
+                f"\t\t\tid = {_lua_str(asset_id)},",
+                f"\t\t\tpattern = {_lua_str(pattern)},",
+                f"\t\t\tgenerator = {_lua_str(audio.generator)},",
+                f"\t\t\tlooped = {looped_lua},",
+                "\t\t},",
+            ]
+        )
+    lines.append("\t},")
+    return "\n".join(lines)
+
+
 def render_main_lua(manifest: EffectManifest) -> str:
     """Genera el código fuente del ModuleScript `Main.lua` con Story Method en 4 fases."""
     meshes_block = _format_meshes_table(manifest.meshes)
     textures_block = _format_textures_table(manifest.textures)
+    audio_block = _format_audio_table(manifest.audio)
     effect_name_lua = _lua_str(manifest.name)
     version_lua = _lua_str(manifest.version)
 
@@ -126,6 +151,7 @@ local EFFECT_VERSION = {version_lua}
 local ASSETS = {{
 {meshes_block}
 {textures_block}
+{audio_block}
 }}
 
 local TIMINGS = {{
@@ -280,6 +306,17 @@ local function createMeshContainer(parent, meshName, assetInfo, cframe, initialS
 \treturn holder, specialMesh
 end
 
+local function createEffectSound(parent, audioName, audioInfo)
+\tlocal sound = Instance.new("Sound")
+\tsound.Name = "SFX_" .. audioName
+\tsound.SoundId = audioInfo.id
+\tsound.Looped = audioInfo.looped == true
+\tsound.Volume = 0.85
+\tsound.RollOffMaxDistance = 120
+\tsound.Parent = parent
+\treturn sound
+end
+
 local function spawnImpactLight(parent, brightness, range, color, duration)
 \tlocal light = Instance.new("PointLight")
 \tlight.Name = "ImpactLight"
@@ -368,6 +405,7 @@ function Main.Play(originCFrame, targetCFrame)
 \tlocal flipbookEmitters = {{}}
 \tlocal trailBeams = {{}}
 \tlocal meshEntries = {{}}
+\tlocal audioInstances = {{}}
 
 \tfor _, texInfo in pairs(ASSETS.textures) do
 \t\tif texInfo.grid == 1 then
@@ -386,6 +424,16 @@ function Main.Play(originCFrame, targetCFrame)
 \t\t\tmesh = mesh,
 \t\t\tinfo = meshInfo,
 \t\t}})
+\tend
+
+\tfor audioName, audioInfo in pairs(ASSETS.audio) do
+\t\tif audioInfo.id ~= "rbxassetid://0" then
+\t\t\tlocal sound = createEffectSound(originAtt, audioName, audioInfo)
+\t\t\ttable.insert(audioInstances, {{
+\t\t\t\tsound = sound,
+\t\t\t\tinfo = audioInfo,
+\t\t\t}})
+\t\tend
 \tend
 
 \t-- Fase 1: Anticipation (acumulación inicial de energía)
@@ -409,6 +457,11 @@ function Main.Play(originCFrame, targetCFrame)
 \t\tfor _, emitter in ipairs(flipbookEmitters) do
 \t\t\temitter:Emit(1)
 \t\tend
+\t\tfor _, audioEntry in ipairs(audioInstances) do
+\t\t\tif audioEntry.info.pattern == "wood_creak" or audioEntry.info.pattern == "heartbeat_loop" then
+\t\t\t\taudioEntry.sound:Play()
+\t\t\tend
+\t\tend
 \tend)
 
 \t-- Fase 2: Tension (compresión y aviso previo al estallido)
@@ -417,6 +470,11 @@ function Main.Play(originCFrame, targetCFrame)
 \t\t\treturn
 \t\tend
 \t\tspawnImpactLight(originAtt, 3.2, 16, Color3.fromRGB(255, 235, 190), 0.14)
+\t\tfor _, audioEntry in ipairs(audioInstances) do
+\t\t\tif audioEntry.info.pattern == "horror_riser" then
+\t\t\t\taudioEntry.sound:Play()
+\t\t\tend
+\t\tend
 \t\tfor _, entry in ipairs(meshEntries) do
 \t\t\tTweenService:Create(
 \t\t\t\tentry.mesh,
@@ -437,6 +495,11 @@ function Main.Play(originCFrame, targetCFrame)
 
 \t\tfor _, emitter in ipairs(flipbookEmitters) do
 \t\t\temitter:Emit(impactMultiplier)
+\t\tend
+\t\tfor _, audioEntry in ipairs(audioInstances) do
+\t\t\tif audioEntry.info.pattern == "sub_drop" or audioEntry.info.pattern == "thread_snap" or audioEntry.info.pattern == "" then
+\t\t\t\taudioEntry.sound:Play()
+\t\t\tend
 \t\tend
 
 \t\tfor _, beam in ipairs(trailBeams) do
@@ -462,6 +525,11 @@ function Main.Play(originCFrame, targetCFrame)
 \t\tend
 \t\tfor _, beam in ipairs(trailBeams) do
 \t\t\tbeam.Enabled = false
+\t\tend
+\t\tfor _, audioEntry in ipairs(audioInstances) do
+\t\t\tif audioEntry.info.looped then
+\t\t\t\taudioEntry.sound:Stop()
+\t\t\tend
 \t\tend
 \t\tfor _, entry in ipairs(meshEntries) do
 \t\t\tTweenService:Create(

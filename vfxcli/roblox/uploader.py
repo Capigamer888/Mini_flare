@@ -36,9 +36,25 @@ class RobloxConfigError(RobloxUploadError):
 class RobloxAuthError(RobloxUploadError):
     """Error de autenticación o permisos (HTTP 401/403) en Roblox Open Cloud."""
 
+    def __init__(self, message: str, *, status_code: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
 
 class RobloxRateLimitError(RobloxUploadError):
     """Error cuando se agotan los reintentos tras respuestas HTTP 429."""
+
+    def __init__(self, message: str, *, status_code: Optional[int] = 429) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class RobloxAudioQuotaError(RobloxUploadError):
+    """Error cuando se agota la cuota mensual o de permisos de subida de Audio en Roblox."""
+
+    def __init__(self, message: str, *, status_code: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class RobloxOperationError(RobloxUploadError):
@@ -187,10 +203,24 @@ def prepare_upload_payload(file_path: Path | str) -> UploadPayload:
             filename=path.name,
             content=path.read_bytes(),
         )
+    if suffix == ".ogg":
+        return UploadPayload(
+            asset_type="Audio",
+            content_type="audio/ogg",
+            filename=path.name,
+            content=path.read_bytes(),
+        )
+    if suffix == ".mp3":
+        return UploadPayload(
+            asset_type="Audio",
+            content_type="audio/mpeg",
+            filename=path.name,
+            content=path.read_bytes(),
+        )
 
     raise RobloxUploadError(
         f"Extensión de archivo no soportada para Roblox Open Cloud: '{suffix}'. "
-        "Formatos admitidos: .png, .obj, .glb, .fbx."
+        "Formatos admitidos: .png, .obj, .glb, .fbx, .ogg, .mp3."
     )
 
 
@@ -259,7 +289,8 @@ def _request_with_retry(
         if status in (401, 403):
             raise RobloxAuthError(
                 f"Autenticación/autorización rechazada por Roblox Open Cloud (HTTP {status}): {detail}. "
-                "Verifica ROBLOX_API_KEY, permisos (`asset:read`, `asset:write`) y ROBLOX_CREATOR_ID."
+                "Verifica ROBLOX_API_KEY, permisos (`asset:read`, `asset:write`) y ROBLOX_CREATOR_ID.",
+                status_code=status,
             )
 
         if status == 429:
@@ -269,7 +300,8 @@ def _request_with_retry(
                 sleep_fn(delay)
                 continue
             raise RobloxRateLimitError(
-                f"Límite de tasa excedido en Roblox Open Cloud (HTTP 429) tras {max_retries + 1} intentos: {detail}"
+                f"Límite de tasa excedido en Roblox Open Cloud (HTTP 429) tras {max_retries + 1} intentos: {detail}",
+                status_code=429,
             )
 
         raise RobloxUploadError(
@@ -410,16 +442,25 @@ def upload_asset(
         "fileContent": (payload.filename, payload.content, payload.content_type),
     }
 
-    response = _request_with_retry(
-        "POST",
-        OPEN_CLOUD_CREATE_ASSET_URL,
-        headers=headers,
-        files=files,
-        session=session,
-        request_timeout=request_timeout,
-        max_retries=max_retries,
-        sleep_fn=sleep_fn,
-    )
+    try:
+        response = _request_with_retry(
+            "POST",
+            OPEN_CLOUD_CREATE_ASSET_URL,
+            headers=headers,
+            files=files,
+            session=session,
+            request_timeout=request_timeout,
+            max_retries=max_retries,
+            sleep_fn=sleep_fn,
+        )
+    except (RobloxAuthError, RobloxRateLimitError) as exc:
+        if payload.asset_type == "Audio" and getattr(exc, "status_code", None) in (403, 429):
+            raise RobloxAudioQuotaError(
+                f"Cuota mensual o permiso de subida de Audio rechazado por Roblox (HTTP {exc.status_code}) "
+                f"para '{asset.name}': {exc}. Tus mallas y texturas ya subidas no se ven afectadas.",
+                status_code=exc.status_code,
+            ) from exc
+        raise
 
     try:
         operation_data = response.json()
@@ -431,15 +472,24 @@ def upload_asset(
     if not isinstance(operation_data, dict):
         raise RobloxOperationError("La respuesta de Roblox Open Cloud debe ser un objeto JSON.")
 
-    return poll_operation(
-        operation_data,
-        headers=headers,
-        session=session,
-        timeout=timeout,
-        poll_interval=poll_interval,
-        max_poll_interval=max_poll_interval,
-        request_timeout=request_timeout,
-        max_retries=max_retries,
-        sleep_fn=sleep_fn,
-        clock_fn=clock_fn,
-    )
+    try:
+        return poll_operation(
+            operation_data,
+            headers=headers,
+            session=session,
+            timeout=timeout,
+            poll_interval=poll_interval,
+            max_poll_interval=max_poll_interval,
+            request_timeout=request_timeout,
+            max_retries=max_retries,
+            sleep_fn=sleep_fn,
+            clock_fn=clock_fn,
+        )
+    except RobloxOperationError as exc:
+        low_msg = str(exc).lower()
+        if payload.asset_type == "Audio" and any(k in low_msg for k in ("quota", "limit", "monthly")):
+            raise RobloxAudioQuotaError(
+                f"Cuota mensual de Audio de Roblox alcanzada para '{asset.name}': {exc}. "
+                "Tus mallas y texturas ya subidas se conservan intactas."
+            ) from exc
+        raise

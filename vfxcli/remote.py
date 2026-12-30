@@ -243,7 +243,7 @@ def _build_remote_payload(endpoint: str, params: dict[str, Any]) -> dict[str, An
             "params": dict(params),
         }
     if endpoint == "ai_mesh":
-        return {
+        payload: dict[str, Any] = {
             "prompt": params.get("prompt"),
             "max_triangles": params.get("max_triangles", 8000),
             "pivot": params.get("pivot", "bottom"),
@@ -251,6 +251,9 @@ def _build_remote_payload(endpoint: str, params: dict[str, Any]) -> dict[str, An
             "provider": params.get("provider"),
             "params": dict(params),
         }
+        if params.get("target_size_studs") is not None:
+            payload["target_size_studs"] = params["target_size_studs"]
+        return payload
     return {"params": dict(params)}
 
 

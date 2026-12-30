@@ -321,9 +321,10 @@ def optimize_output_glb(
     *,
     max_triangles: int,
     pivot: str,
+    target_size_studs: Optional[float] = None,
     skip_optimize: bool = False,
 ) -> Path:
-    """Pasa el `.glb` crudo por `roblox_optimizer.py` asegurando `< max_triangles`, pivote y texturas."""
+    """Pasa el `.glb` crudo por `roblox_optimizer.py` asegurando `< max_triangles`, escala exacta en studs, pivote y texturas."""
     output_glb.parent.mkdir(parents=True, exist_ok=True)
     if skip_optimize:
         shutil.copy2(raw_glb, output_glb)
@@ -348,6 +349,8 @@ def optimize_output_glb(
         "--pivot",
         pivot,
     ]
+    if target_size_studs is not None:
+        cmd.extend(["--target-size-studs", str(target_size_studs)])
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240.0, check=False)
     if proc.returncode != 0 or not output_glb.is_file() or output_glb.stat().st_size == 0:
         detail = (proc.stderr or proc.stdout or "Error en roblox_optimizer.py")[-800:]
@@ -374,6 +377,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=("bottom", "center"),
         default="bottom",
         help="Posición del origen de la malla (defecto: bottom).",
+    )
+    parser.add_argument(
+        "--target-size-studs",
+        type=float,
+        default=None,
+        help="Escala uniformemente la escultura para que su dimensión máxima mida este valor en studs.",
     )
     parser.add_argument(
         "--backend",
@@ -420,6 +429,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 output_path,
                 max_triangles=args.max_triangles,
                 pivot=args.pivot,
+                target_size_studs=args.target_size_studs,
                 skip_optimize=args.skip_optimize,
             )
     finally:

@@ -27,7 +27,7 @@ defecto `.`).
   ```powershell
   python -m vfxcli doctor [--check-remote]
   ```
-  Revisa dependencias Python (`numpy`, `trimesh`, `Pillow`, `requests`), Blender local
+  Revisa dependencias Python (`numpy`, `trimesh`, `Pillow`, `requests`, `soundfile`), Blender local
   (`BLENDER_PATH`/`PATH`), credenciales Roblox (`ROBLOX_API_KEY`, `ROBLOX_CREATOR_ID`),
   proveedores AI Mesh y estado del GPU Worker (`VFXCLI_GPU_URL`). Con `--check-remote`
   ejecuta `GET /health` en vivo y reporta `blender`, `gpu`, `cycles_gpu`, `vram` libre/total
@@ -38,8 +38,8 @@ defecto `.`).
   python -m vfxcli init <nombre_efecto>
   ```
   Flags opcionales: `--effect-version <semver>` (defecto `0.1.0`), `--with-examples`, `--force`.
-  Crea `effects/<nombre_efecto>/` con subcarpetas `meshes/`, `textures/`, `luau/` y `manifest.json`.
-  Reglas de nombres: solo `[A-Za-z0-9_-]`, empezando por letra o número, y nombres de asset únicos entre `meshes` y `textures`.
+  Crea `effects/<nombre_efecto>/` con subcarpetas `meshes/`, `textures/`, `audio/`, `luau/` y `manifest.json`.
+  Reglas de nombres: solo `[A-Za-z0-9_-]`, empezando por letra o número, y nombres de asset únicos entre `meshes`, `textures` y `audio`.
 
 - **Hornear mallas y texturas (local o en GPU remota)**:
   ```powershell
@@ -57,6 +57,7 @@ defecto `.`).
   - Sube solo assets sin `asset_id` o con `generator_hash != uploaded_hash`, y persiste `asset_id` + `uploaded_hash` en `manifest.json`.
   - `.png` se sube como `Decal` (`image/png`).
   - `.obj` se convierte automáticamente en memoria a `.glb` con `trimesh` y se sube como `Model` (`model/gltf-binary`). `.glb` (de `blender_meshes` o `ai_mesh`) y `.fbx` se suben directo como `Model`.
+  - `.ogg` se sube como `Audio` (`audio/ogg`) y `.mp3` como `Audio` (`audio/mpeg`). Si se agota la cuota mensual de subida de Audio de Roblox (HTTP 403/429), `vfxcli` emite un `[WARN]` claro y conserva intactos todos los `asset_id` de mallas y texturas ya subidas en `manifest.json`.
   - Con `--dry-run`: lista los assets pendientes sin hacer llamadas HTTP.
 
 - **Compilar scripts Luau**:
@@ -97,10 +98,11 @@ Genera `.glb` optimizados (eje `+Y` arriba, `DECIMATE` automático `< 10,000` tr
 | `sculpted_spike_cluster` | Cúmulo esculpido de garras, cristales o rocas fracturadas (`REMESH` Voxel + `DISPLACE` Voronoi/Clouds) | `count=9`, `radius=2.5`, `height=4.0`, `roughness=0.35`, `seed=42`, `max_triangles=8000` |
 | `cloth_ribbon` | Telas, capas o cintas orgánicas onduladas/rasgadas (`CLOTH` congelado en `frame` + `SOLIDIFY`) | `length=8.0`, `width=2.2`, `waves=3`, `frame=15`, `tear_amount=0.25`, `seed=42`, `max_triangles=8000` |
 
-**Acabado PBR horneado en Cycles (`cycles_bake`, opcional en los 3 shapes)**:
-Añade `material_preset` en `params` para construir un shader procedural con `Ambient Occlusion`, `Geometry (Pointiness)`, `Noise` y `Voronoi`, hornear mapas `1024x1024` de **Color** y **Roughness** en Cycles GPU y empaquetarlos dentro del `.glb` (`Principled BSDF`) para que lleguen listos como `MeshPart` texturizado a Roblox Studio:
-- `material_preset`: `"none"` (defecto, sin bakeo), `"obsidian_veins"` (obsidiana oscura con vetas en hendiduras), `"tattered_shadow"` (tela fúnebre mate con bordes ceniza), `"bone_porcelain"` (porcelana/hueso antiguo con microgrietas) o `"cursed_gold"` (oro victoriano oxidado con pátina oscura en grietas).
-- Parámetros opcionales: `primary_color` (`#RRGGBB`), `accent_color` (`#RRGGBB`), `texture_size` (defecto `1024`).
+**Acabado PBR horneado en Cycles + calibración de escala (`cycles_bake` + `target_size_studs`, opcional en los 3 shapes)**:
+- `target_size_studs`: número float > 0 opcional; escala uniformemente la malla para que su dimensión máxima del bounding box coincida exactamente con esa medida en studs antes de aplicar transformaciones (`Transform Apply`) y exportar el `.glb`.
+- Añade `material_preset` en `params` para construir un shader procedural con `Ambient Occlusion`, `Geometry (Pointiness)`, `Noise` y `Voronoi`, hornear mapas `1024x1024` de **Color**, **Roughness**, **Normal Map** (Tangent Space, `Non-Color`, conectado vía `ShaderNodeNormalMap` para relieve real ante `SpotLight`s) y, en presets translúcidos, canal **Alpha** (desgarros orgánicos con `BLEND`/`CLIP`), empaquetados dentro del `.glb` (`Principled BSDF`) para que lleguen listos como `MeshPart` + `SurfaceAppearance` a Roblox Studio:
+  - `material_preset`: `"none"` (defecto, sin bakeo), `"obsidian_veins"` (obsidiana oscura con vetas en hendiduras), `"tattered_shadow"` (tela fúnebre mate con bordes ceniza y **desgarros Alpha** `BLEND`), `"bone_porcelain"` (porcelana/hueso antiguo con microgrietas) o `"cursed_gold"` (oro victoriano oxidado con pátina oscura en grietas).
+  - Parámetros opcionales: `primary_color` (`#RRGGBB`), `accent_color` (`#RRGGBB`), `texture_size` (defecto `1024`).
 
 ### C. Esculturas orgánicas AI 3D (`"generator": "ai_mesh"`)
 Genera `.glb` en `effects/<nombre_efecto>/meshes/<nombre>.glb` optimizados para Roblox mediante el GPU Worker (`gpu_worker/colab_worker.ipynb` con `ENABLE_AI_MESH = True` -> `gpu_worker/ai_mesh_runner.py`, o Cloud Run) o proveedores externos:
@@ -109,6 +111,7 @@ Genera `.glb` en `effects/<nombre_efecto>/meshes/<nombre>.glb` optimizados para 
 - Parámetros en `params`:
   - `prompt` (**requerido**): descripción detallada de la escultura (ej. `"stylized roaring obsidian dragon head for anime game VFX, clean silhouette"`).
   - `max_triangles`: límite tras optimización (defecto `8000`, máximo `9999`).
+  - `target_size_studs`: tamaño máximo exacto en studs tras optimización (opcional, altamente recomendado para calibrar esculturas de Hunyuan3D al tamaño exacto de escena).
   - `pivot`: `"bottom"` (defecto) o `"center"`.
   - `seed`: entero determinista (defecto `42`).
   - `provider`: `"remote"` (defecto, usa `VFXCLI_GPU_URL`), `"tripo"` (`TRIPO_API_KEY`) o `"meshy"` (`MESHY_API_KEY`).
@@ -147,6 +150,17 @@ Renderiza flipbooks `4x4` u `8x8` (`1024x1024` PNG `RGBA`, fondo transparente `f
 
 Úsalo cuando necesites volumen 3D real, sombras internas o relieve PBR imposible de lograr con ruido 2D en CPU (`textures`).
 
+### F. Audio cinematográfico procedural (`"generator": "audio"`)
+Declara efectos de sonido en el array opcional `"audio"` de `manifest.json`. Genera `.ogg` Vorbis a `44100 Hz` en `effects/<nombre_efecto>/audio/<nombre>.ogg` (100% NumPy determinista por `seed`, normalizado a `-1 dBFS` sin clipping y con fades suaves; con fallback limpio a `.wav`), listos para subirse como `assetType = "Audio"` en Roblox Open Cloud y compilarse en `ASSETS.audio` dentro de `Main.lua`. Despacha mediante `params["pattern"]`:
+
+| `pattern` | Uso cinematográfico | Parámetros principales (por defecto) |
+| :--- | :--- | :--- |
+| `sub_drop` | Impacto sub-grave cinematográfico (`42–75 Hz` con caída exponencial de pitch, transiente seco y cola oscura) | `duration=2.4`, `start_hz=74.0`, `end_hz=42.0`, `seed=42` |
+| `horror_riser` | Tensión ascendente disonante (tritono + parciales inarmónicos + ruido multibanda abriéndose hacia el clímax) | `duration=3.5`, `base_hz=98.0`, `intensity=0.9`, `seed=42` |
+| `heartbeat_loop` | Latido denso y pesado (`lub-dub` sub-grave) en bucle limpio sin clics para fases de lentitud / terror | `bpm=64.0`, `beats=4`, `duration` (opcional), `seed=42` |
+| `wood_creak` | Crujido orgánico seco de madera/bisagra/articulaciones mediante impulsos stick-slip resonantes | `duration=1.5`, `resonance_hz=310.0`, `creak_density=1.0`, `seed=42` |
+| `thread_snap` | Chasquido metálico afilado y tenso para amarre de hilos del cuerpo espiritual o cortes secos | `duration=0.65`, `tension_hz=660.0`, `seed=42` |
+
 ### Ejemplo válido de `effects/<nombre_efecto>/manifest.json`
 ```json
 {
@@ -165,7 +179,7 @@ Renderiza flipbooks `4x4` u `8x8` (`1024x1024` PNG `RGBA`, fondo transparente `f
     {
       "name": "shadow_tendrils",
       "generator": "blender_meshes",
-      "params": { "shape": "organic_tendrils", "count": 6, "length": 6.5, "thickness": 0.25, "twist": 2.0, "curl": 0.9, "seed": 42, "max_triangles": 7000 },
+      "params": { "shape": "organic_tendrils", "count": 6, "length": 6.5, "thickness": 0.25, "twist": 2.0, "curl": 0.9, "material_preset": "obsidian_veins", "target_size_studs": 24.0, "seed": 42, "max_triangles": 7000 },
       "output": "meshes/shadow_tendrils.glb",
       "generator_hash": null,
       "asset_id": null,
@@ -174,7 +188,7 @@ Renderiza flipbooks `4x4` u `8x8` (`1024x1024` PNG `RGBA`, fondo transparente `f
     {
       "name": "dragon_head",
       "generator": "ai_mesh",
-      "params": { "prompt": "stylized roaring obsidian dragon head, sharp anime silhouette, VFX sculpture", "max_triangles": 7500, "pivot": "center", "seed": 7, "provider": "remote" },
+      "params": { "prompt": "stylized roaring obsidian dragon head, sharp anime silhouette, VFX sculpture", "max_triangles": 7500, "target_size_studs": 18.0, "pivot": "center", "seed": 7, "provider": "remote" },
       "output": "meshes/dragon_head.glb",
       "generator_hash": null,
       "asset_id": null,
@@ -198,6 +212,17 @@ Renderiza flipbooks `4x4` u `8x8` (`1024x1024` PNG `RGBA`, fondo transparente `f
       "generator": "textures",
       "params": { "pattern": "wispy_trail", "size": 1024, "grid": 1, "color_mode": "tintable", "waves": 3, "seed": 19 },
       "output": "textures/ribbon_trail.png",
+      "generator_hash": null,
+      "asset_id": null,
+      "uploaded_hash": null
+    }
+  ],
+  "audio": [
+    {
+      "name": "climax_sub_drop",
+      "generator": "audio",
+      "params": { "pattern": "sub_drop", "duration": 2.4, "start_hz": 74.0, "end_hz": 42.0, "seed": 42 },
+      "output": "audio/climax_sub_drop.ogg",
       "generator_hash": null,
       "asset_id": null,
       "uploaded_hash": null
@@ -286,3 +311,28 @@ Cuando el usuario pida corregir un detalle puntual de un efecto ya existente (po
    - Recuerda que `python -m vfxcli build-luau <nombre_efecto>` regenera `Main.lua` desde la plantilla base y sobrescribe ediciones manuales.
    - Si `Main.lua` ya fue personalizado con el Story Method, **actualiza únicamente** el `id` (o el ajuste específico de timing/color/escala) en `effects/<nombre_efecto>/luau/Main.lua` y sincronízalo en `ReplicatedStorage/VFX/<nombre_efecto>/Main` en Studio, sin tocar el resto de mallas, texturas ni tiempos que ya funcionan bien.
    - Si la malla modificada es un `.glb` subido como `Model`, repite la verificación de `MeshPart`/`Model` solo para esa malla.
+
+---
+
+## 5. Estándar Cinematográfico 100/100 (Cutscenes y Dominios)
+
+Toda cinemática, expansión de dominio o habilidad épica inyectada en Roblox Studio vía MCP **debe cumplir obligatoriamente** estos 5 pilares para alcanzar calidad cinematográfica real:
+
+1. **Iluminación `Future` con sombras direccionales reales:**
+   - Configura explícitamente `Lighting.Technology = Enum.Technology.Future` y `Lighting.GlobalShadows = true` vía MCP en el lugar (nunca dejes `Voxel` ni `ShadowMap`).
+   - Reduce `Ambient` y `OutdoorAmbient` a valores muy oscuros durante la escena y modela las siluetas con `SpotLight`s direccionales con `Shadows = true` (contraluz / *rim light* recortando la figura y foco cenital dramático aprovechando los Normal Maps PBR de las mallas).
+
+2. **Cámara con física `Spring` + Curvas Bézier:**
+   - **Prohibido** usar `CFrame:Lerp` lineal plano o interpolaciones robóticas para la cámara cinematográfica.
+   - Implementa un **resorte amortiguado (*Spring Damper*)** para *trauma shake*, pulso orgánico de respiración, retroceso de impacto e inercia suave entre cortes, combinado con **curvas Bézier** cúbicas/cuadráticas y easing `Cubic`/`Exponential` para los recorridos de posición y mirada (`lookAt`).
+
+3. **Hitstop + Impact Frames:**
+   - En el impacto principal y en los amarres críticos de tensión, aplica un **congelamiento breve (*Hitstop* de `0.08–0.12s`)** acompañado de **2 a 3 *Impact Frames* (`~0.04s` cada uno)** alternando contraste extremo, inversión/monocromo carmesí en `ColorCorrectionEffect` y líneas radiales de tensión (*speed/impact lines*) en `ScreenGui`.
+
+4. **`AudioController` con efecto de Lentitud (oído ahogado):**
+   - Reproduce los SFX generados por `vfxcli` (`sub_drop`, `horror_riser`, `heartbeat_loop`, `wood_creak`, `thread_snap`) sincronizados con cada fase desde un módulo `AudioController` dedicado.
+   - Durante fases de terror psicológico o lentitud temporal, inyecta en `SoundService` un `EqualizerSoundEffect` (`HighGain = -80`, `MidGain = -25`) junto con un `ReverbSoundEffect` para simular oído ahogado/presión ambiental, y garantiza restaurar y eliminar ambos efectos al 100% dentro de `Cleanup()`.
+
+5. **Precarga real de `MeshPart` en `ReplicatedStorage`:**
+   - En Roblox, `InsertService:LoadAsset()` falla en `LocalScript` y `SpecialMesh.MeshId` no renderiza IDs de tipo `Model`.
+   - Al inyectar en Studio vía MCP, inserta los modelos `.glb` subidos y guarda los **`MeshPart` reales** directamente dentro de **`ReplicatedStorage/VFX/<efecto>/Assets`** conservando intactos sus hijos `SurfaceAppearance` PBR (ColorMap, RoughnessMap, NormalMap y AlphaMode), de modo que el cliente los clone en tiempo real al instante sin errores de red ni piezas invisibles.
